@@ -1,0 +1,6 @@
+{
+  "name": "Meadowbrook Pet Supply POS",
+  "description": "Single-store pet shop cashier terminal and manager dashboard with barcode scanning, inventory tracking, loyalty rewards, receipt printing, sales analytics, and offline data synchronization.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
