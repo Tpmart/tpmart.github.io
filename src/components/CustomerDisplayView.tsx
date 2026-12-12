@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bone,
@@ -7,15 +7,15 @@ import {
   Minimize2,
   Package,
   PawPrint,
+  QrCode,
   ShoppingBag,
   Smile,
   Sparkles,
   Star,
   Wifi,
-  WifiOff,
 } from 'lucide-react';
 import type { Product, Sale, StoreState } from '../types/pos';
-import { CASHIER_NAME, STORE_LOGO_URL } from '../data/seed';
+import { CASHIER_NAME, LANKA_QR_URL, STORE_LOGO_URL } from '../data/seed';
 import {
   calculateCartTotals,
   formatCompactWeightLabel,
@@ -77,37 +77,79 @@ export function CustomerDisplayView({
   onToggleTheme,
 }: CustomerDisplayViewProps) {
   const [wsConnected, setWsConnected] = useState(false);
+  const [browserOffline, setBrowserOffline] = useState(
+    () => typeof navigator !== 'undefined' && navigator.onLine === false,
+  );
   const [recentCompletedSale, setRecentCompletedSale] = useState<Sale | null>(
     null,
   );
   const [clockNow, setClockNow] = useState(() => new Date());
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [topBarHovered, setTopBarHovered] = useState(false);
+  const [qrImgFailed, setQrImgFailed] = useState(false);
   const [ambientIdx, setAmbientIdx] = useState(() =>
     Math.floor(Math.random() * IDLE_AMBIENT_PALETTES.length),
   );
+  const dismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const activeInvoice =
     storeState.invoices.find((inv) => inv.id === storeState.activeInvoiceId) ??
     storeState.invoices[0];
 
   const activeItemsLen = activeInvoice?.items.length ?? 0;
+  const activeCashier = storeState.activeCashierName || CASHIER_NAME;
+  const layout = storeState.layoutConfig;
 
-  // Clear post-sale thank-you screen whenever active invoice starts receiving items
+  const scheduleDismissToIdle = () => {
+    if (dismissTimerRef.current) {
+      clearTimeout(dismissTimerRef.current);
+    }
+    dismissTimerRef.current = setTimeout(() => {
+      dismissTimerRef.current = null;
+      setRecentCompletedSale(null);
+    }, 3000);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (dismissTimerRef.current) {
+        clearTimeout(dismissTimerRef.current);
+        dismissTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Clear post-sale screen immediately if a new order starts receiving items
   useEffect(() => {
     if (activeItemsLen > 0) {
+      if (dismissTimerRef.current) {
+        clearTimeout(dismissTimerRef.current);
+        dismissTimerRef.current = null;
+      }
       setRecentCompletedSale(null);
     }
   }, [activeItemsLen]);
 
-  // Auto-dismiss completed sale screen after 12 seconds
+  // If browser goes offline, return silently to idle welcome screen instead of showing an offline notice
   useEffect(() => {
-    if (!recentCompletedSale) return;
-    const timer = setTimeout(() => {
+    const onOffline = () => {
+      setBrowserOffline(true);
+      if (dismissTimerRef.current) {
+        clearTimeout(dismissTimerRef.current);
+        dismissTimerRef.current = null;
+      }
       setRecentCompletedSale(null);
-    }, 12000);
-    return () => clearTimeout(timer);
-  }, [recentCompletedSale]);
+    };
+    const onOnline = () => {
+      setBrowserOffline(false);
+    };
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, []);
 
   // Live clock tick
   useEffect(() => {
@@ -117,7 +159,7 @@ export function CustomerDisplayView({
     return () => clearInterval(timer);
   }, []);
 
-  // Continuously cycle random vibrant ambient background colors (no idle delay)
+  // Continuously cycle ambient background colors
   useEffect(() => {
     const timer = setInterval(() => {
       setAmbientIdx((prev) => {
@@ -164,13 +206,19 @@ export function CustomerDisplayView({
       if (msg.type === 'store:state' && msg.state) {
         onSyncStoreState(msg.state);
       } else if (msg.type === 'sale:completed' && msg.sale) {
+        if (dismissTimerRef.current) {
+          clearTimeout(dismissTimerRef.current);
+          dismissTimerRef.current = null;
+        }
         setRecentCompletedSale(msg.sale);
+      } else if (msg.type === 'sale:dismissed') {
+        scheduleDismissToIdle();
       }
     };
     return () => channel.close();
   }, [onSyncStoreState]);
 
-  // Shared WebSocket listener for cross-device customer tablet/monitor
+  // Shared WebSocket listener for cross-device customer display
   useEffect(() => {
     let disposed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -196,7 +244,13 @@ export function CustomerDisplayView({
           if (msg.type === 'store:state' && msg.state) {
             onSyncStoreState(msg.state);
           } else if (msg.type === 'sale:completed' && msg.sale) {
+            if (dismissTimerRef.current) {
+              clearTimeout(dismissTimerRef.current);
+              dismissTimerRef.current = null;
+            }
             setRecentCompletedSale(msg.sale);
+          } else if (msg.type === 'sale:dismissed') {
+            scheduleDismissToIdle();
           }
         } catch {
           // Ignore malformed WS message
@@ -235,6 +289,7 @@ export function CustomerDisplayView({
   };
 
   const showingCompleted =
+    !browserOffline &&
     recentCompletedSale !== null &&
     (!activeInvoice || activeInvoice.items.length === 0);
 
@@ -268,29 +323,32 @@ export function CustomerDisplayView({
     quantity: number;
     lineTotal: number;
     isCustomQuantity?: boolean;
-  }> = showingCompleted
-    ? recentCompletedSale.items.map((i, idx) => ({
-        key: `${i.productId}-${idx}`,
-        productId: i.productId,
-        barcode: i.barcode,
-        name: i.name,
-        unitPrice: i.unitPrice,
-        quantity: i.quantity,
-        lineTotal: i.lineTotal,
-        isCustomQuantity: i.isCustomQuantity,
-      }))
-    : (activeInvoice?.items ?? []).map((i, idx) => ({
-        key: `${i.productId}-${idx}`,
-        productId: i.productId,
-        barcode: i.barcode,
-        name: i.name,
-        unitPrice: i.unitPrice,
-        quantity: i.quantity,
-        lineTotal: roundMoney(i.unitPrice * i.quantity),
-        isCustomQuantity: i.isCustomQuantity,
-      }));
+  }> = browserOffline
+    ? []
+    : showingCompleted
+      ? recentCompletedSale.items.map((i, idx) => ({
+          key: `${i.productId}-${idx}`,
+          productId: i.productId,
+          barcode: i.barcode,
+          name: i.name,
+          unitPrice: i.unitPrice,
+          quantity: i.quantity,
+          lineTotal: i.lineTotal,
+          isCustomQuantity: i.isCustomQuantity,
+        }))
+      : (activeInvoice?.items ?? []).map((i, idx) => ({
+          key: `${i.productId}-${idx}`,
+          productId: i.productId,
+          barcode: i.barcode,
+          name: i.name,
+          unitPrice: i.unitPrice,
+          quantity: i.quantity,
+          lineTotal: roundMoney(i.unitPrice * i.quantity),
+          isCustomQuantity: i.isCustomQuantity,
+        }));
 
-  const hasOngoingOrder = displayItems.length > 0 || showingCompleted;
+  const hasOngoingOrder = !browserOffline && (displayItems.length > 0 || showingCompleted);
+  const compactRows = displayItems.length > 6;
   const ambientPalette = IDLE_AMBIENT_PALETTES[ambientIdx];
 
   const itemCount = displayItems.reduce(
@@ -302,7 +360,7 @@ export function CustomerDisplayView({
     storeState.products.find((p) => p.id === productId);
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#f4f7fb] text-black relative overflow-hidden">
+    <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#f4f7fb] dark:bg-[#07090d] text-black relative">
       {/* Auto-hidden top bar: invisible in customer screen unless hovering top 12px edge */}
       <div
         data-testid="customer-top-hover-zone"
@@ -318,7 +376,7 @@ export function CustomerDisplayView({
               : 'opacity-0 -translate-y-full pointer-events-none'
           }`}
         >
-          <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2">
+          <div className="w-full flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-3 min-w-0">
               {onSwitchToPos && (
                 <button
@@ -332,36 +390,28 @@ export function CustomerDisplayView({
               )}
               <img
                 src={STORE_LOGO_URL}
-                alt="tpmart POS"
+                alt={layout?.posBrandName || 'Tharushi Pet Mart POS'}
                 className="w-10 h-10 rounded-full object-cover bg-white border border-slate-200 shrink-0"
               />
               <div className="min-w-0">
                 <h1 className="text-base font-extrabold tracking-tight text-black truncate">
-                  THARUSHI PET MART
+                  {layout?.receiptShopName || 'THARUSHI PET MART'}
                 </h1>
                 <p className="text-xs font-semibold text-slate-600 truncate">
                   {showingCompleted
-                    ? `Receipt ${recentCompletedSale.receiptNumber}`
-                    : `${activeInvoice?.label ?? 'Invoice #1'} · Cashier: ${CASHIER_NAME}`}
+                    ? `Receipt ${recentCompletedSale.receiptNumber} · Cashier: ${recentCompletedSale.cashierName || activeCashier}`
+                    : `${activeInvoice?.label ?? 'Invoice -1'} · Cashier: ${activeCashier}`}
                 </p>
               </div>
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-xs font-bold border ${
-                  wsConnected
-                    ? 'bg-slate-100 text-black border-slate-200'
-                    : 'bg-red-50 text-red-700 border-red-300'
-                }`}
-              >
-                {wsConnected ? (
+              {wsConnected && !browserOffline && (
+                <span className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-xs font-bold border bg-slate-100 text-black border-slate-200">
                   <Wifi className="w-3.5 h-3.5 text-black" />
-                ) : (
-                  <WifiOff className="w-3.5 h-3.5 text-red-600" />
-                )}
-                {wsConnected ? 'Live' : 'Reconnecting'}
-              </span>
+                  Live
+                </span>
+              )}
 
               {onToggleTheme && (
                 <ThemeSwitch theme={theme} onToggle={onToggleTheme} />
@@ -386,20 +436,20 @@ export function CustomerDisplayView({
         </header>
       </div>
 
-      {/* Main Full-Screen Customer Checkout Display */}
-      <main className="relative z-10 flex-1 min-h-screen max-w-[1600px] w-full mx-auto p-3 sm:p-4 grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-        {/* Left/Full-Width: Always-Animated Background + Solid Logo with Stars & Playing Dogs */}
+      {/* Zero outer margin, rounded inner corners, independent scrollable split panels */}
+      <main className="relative z-10 flex-1 h-full w-full p-0 m-0 overflow-hidden grid grid-cols-12 gap-2.5 items-stretch">
+        {/* Left/Full-Width: Idle Welcome Animation OR Opaque Crisp White Item Table */}
         <section
           aria-label="Customer item list"
           className={`${
-            hasOngoingOrder ? 'lg:col-span-8' : 'lg:col-span-12'
-          } relative rounded-2xl border border-slate-200 bg-white flex flex-col overflow-hidden min-h-[460px] shadow-xs transition-all duration-300`}
+            hasOngoingOrder ? 'col-span-8' : 'col-span-12'
+          } relative h-full min-h-0 rounded-2xl border border-slate-200 bg-white dark:bg-[#10141c] flex flex-col overflow-hidden shadow-xs`}
         >
-          {/* Always-On Flowing Ambient Color Background */}
+          {/* Ambient background animation always stays behind both idle welcome view and under the invoice */}
           <div
             data-testid="customer-idle-ambient"
             aria-hidden="true"
-            className={`pointer-events-none absolute inset-0 overflow-hidden bg-gradient-to-br ${ambientPalette.wash} transition-colors duration-1000`}
+            className={`pointer-events-none absolute inset-0 z-0 overflow-hidden bg-gradient-to-br ${ambientPalette.wash} transition-colors duration-1000`}
           >
             <div
               className={`absolute -top-24 -left-24 h-96 w-96 rounded-full blur-3xl transition-colors duration-1000 animate-ambient-drift ${ambientPalette.orbA}`}
@@ -414,9 +464,7 @@ export function CustomerDisplayView({
 
           {displayItems.length === 0 ? (
             <div className="relative z-10 flex-1 flex flex-col items-center justify-center p-8 text-center space-y-6 animate-customer-pop">
-              {/* Solid Center Logo surrounded by randomly glowing stars & playful animated dogs */}
               <div className="relative flex items-center justify-center w-80 sm:w-96 h-48 select-none">
-                {/* Randomly glowing twinkling stars */}
                 <Star
                   aria-hidden="true"
                   className="absolute top-2 left-12 w-5 h-5 text-amber-400 fill-amber-400 animate-star-twinkle"
@@ -442,7 +490,6 @@ export function CustomerDisplayView({
                   className="absolute top-1 right-28 w-3.5 h-3.5 text-amber-400 fill-amber-400 animate-star-twinkle delay-1000"
                 />
 
-                {/* Playful dog & paw left */}
                 <div
                   aria-hidden="true"
                   className="absolute left-4 sm:left-6 bottom-6 flex flex-col items-center gap-1"
@@ -451,15 +498,13 @@ export function CustomerDisplayView({
                   <Dog className="w-11 h-11 text-blue-600 dark:text-blue-400 animate-dog-play-left" />
                 </div>
 
-                {/* Solid, steady Store Emblem (no icon animation) */}
                 <img
                   src={STORE_LOGO_URL}
-                  alt="Tharushi Pet Mart"
+                  alt={layout?.receiptShopName || 'Tharushi Pet Mart'}
                   data-testid="customer-solid-logo"
                   className="relative z-10 w-32 h-32 sm:w-36 sm:h-36 rounded-full object-cover bg-white border-2 border-blue-600 shadow-lg"
                 />
 
-                {/* Playful dog & paw right */}
                 <div
                   aria-hidden="true"
                   className="absolute right-4 sm:right-6 bottom-6 flex flex-col items-center gap-1"
@@ -471,10 +516,10 @@ export function CustomerDisplayView({
 
               <div className="space-y-1.5">
                 <h2 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-black">
-                  Welcome to Tharushi Pet Mart
+                  {layout?.customerWelcomeTitle || 'Welcome to Tharushi Pet Mart'}
                 </h2>
                 <p className="text-base font-semibold text-slate-600">
-                  Ready for next order
+                  {layout?.customerWelcomeSubtitle || 'Ready for next order'}
                 </p>
               </div>
               <div
@@ -490,67 +535,82 @@ export function CustomerDisplayView({
               </div>
             </div>
           ) : (
-            <div className="relative z-10 flex-1 overflow-y-auto overflow-x-auto">
-              <table className="w-full text-left border-collapse">
+            <div
+              data-testid="customer-items-scroll-pane"
+              className="relative z-10 flex-1 min-h-0 overflow-y-auto overflow-x-auto bg-transparent"
+            >
+              <table className="w-full text-left border-collapse bg-transparent">
                 <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200 text-xs font-extrabold uppercase tracking-wider text-slate-800">
                   <tr>
-                    <th className="py-3 px-2.5 w-8">#</th>
-                    <th className="py-3 px-2.5">Item</th>
-                    <th className="py-3 px-2.5 text-right">Price</th>
-                    <th className="py-3 px-2.5 text-center">Qty</th>
-                    <th className="py-3 px-3 text-right">Amount</th>
+                    <th className={`${compactRows ? 'py-2' : 'py-3'} px-2.5 w-8`}>#</th>
+                    <th className={`${compactRows ? 'py-2' : 'py-3'} px-2.5`}>Item</th>
+                    <th className={`${compactRows ? 'py-2' : 'py-3'} px-2.5 text-right`}>Price</th>
+                    <th className={`${compactRows ? 'py-2' : 'py-3'} px-2.5 text-center`}>Qty</th>
+                    <th className={`${compactRows ? 'py-2' : 'py-3'} px-3 text-right`}>Amount</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className="divide-y divide-slate-100 bg-transparent border-b border-slate-200 dark:border-slate-800">
                   {displayItems.map((item, idx) => {
                     const isLatest =
                       !showingCompleted && idx === displayItems.length - 1;
                     const prod = findProductThumb(item.productId);
+                    const cellPadY = compactRows ? 'py-1.5' : 'py-3';
                     return (
                       <tr
                         key={`${item.key}-${item.quantity}`}
+                        data-testid="customer-order-row"
                         className={`animate-customer-row ${
                           isLatest
-                            ? 'bg-slate-100 border-l-4 border-l-blue-600'
-                            : 'hover:bg-slate-50'
+                            ? 'bg-slate-100 dark:bg-[#1b212d] ring-1 ring-inset ring-blue-500/40'
+                            : 'bg-white dark:bg-[#10141c]'
                         }`}
                       >
-                        <td className="py-3 px-2.5 font-mono text-sm font-bold text-slate-600 tabular-nums">
+                        <td className={`${cellPadY} px-2.5 font-mono text-sm font-bold text-slate-600 tabular-nums`}>
                           {idx + 1}
                         </td>
-                        <td className="py-3 px-2.5">
+                        <td className={`${cellPadY} px-2.5`}>
                           <div className="flex items-center gap-2.5">
                             {prod?.imageUrl ? (
                               <img
                                 src={prod.imageUrl}
                                 alt={item.name}
-                                className="w-10 h-10 rounded-lg object-cover border border-slate-200 shrink-0 hidden xl:block"
+                                className={`${
+                                  compactRows ? 'w-8 h-8' : 'w-10 h-10'
+                                } rounded-lg object-cover border border-slate-200 shrink-0 hidden md:block`}
                               />
                             ) : (
-                              <div className="w-10 h-10 rounded-lg bg-slate-100 border border-slate-200 items-center justify-center text-slate-500 shrink-0 hidden xl:flex">
+                              <div
+                                className={`${
+                                  compactRows ? 'w-8 h-8' : 'w-10 h-10'
+                                } rounded-lg bg-slate-100 border border-slate-200 items-center justify-center text-slate-500 shrink-0 hidden md:flex`}
+                              >
                                 <Package className="w-4 h-4" />
                               </div>
                             )}
                             <div className="min-w-0">
-                              <p className="text-sm sm:text-base font-bold text-black leading-snug">
+                              <p
+                                className={`${
+                                  compactRows ? 'text-xs sm:text-sm' : 'text-sm sm:text-base'
+                                } font-bold text-black leading-snug`}
+                              >
                                 {item.name}
                               </p>
-                              <p className="font-mono text-xs text-slate-600">
+                              <p className="font-mono text-[11px] text-slate-600">
                                 #{item.barcode}
                               </p>
                             </div>
                           </div>
                         </td>
-                        <td className="py-3 px-2.5 text-right font-mono text-xs sm:text-sm text-slate-800 tabular-nums whitespace-nowrap">
+                        <td className={`${cellPadY} px-2.5 text-right font-mono text-xs sm:text-sm text-slate-800 tabular-nums whitespace-nowrap`}>
                           {formatCurrency(item.unitPrice)}
                           {item.isCustomQuantity ? '/kg' : ''}
                         </td>
-                        <td className="py-3 px-2.5 text-center font-mono text-sm sm:text-base font-extrabold text-black tabular-nums whitespace-nowrap">
+                        <td className={`${cellPadY} px-2.5 text-center font-mono text-sm sm:text-base font-extrabold text-black tabular-nums whitespace-nowrap`}>
                           {item.isCustomQuantity
                             ? formatCompactWeightLabel(item.quantity)
                             : `× ${roundQty(item.quantity)}`}
                         </td>
-                        <td className="py-3 px-3 text-right font-mono text-base sm:text-lg font-extrabold text-black tabular-nums whitespace-nowrap">
+                        <td className={`${cellPadY} px-3 text-right font-mono text-base sm:text-lg font-extrabold text-black tabular-nums whitespace-nowrap`}>
                           {formatCurrency(item.lineTotal)}
                         </td>
                       </tr>
@@ -562,24 +622,25 @@ export function CustomerDisplayView({
           )}
         </section>
 
-        {/* Right: Hidden when idle; Shown only during an ongoing or completed order */}
+        {/* Top-Right Pinned Independent Scrolling Summary + Bottom LankaQR */}
         {hasOngoingOrder && (
           <aside
-            aria-label="Order total and payment summary"
-            className="lg:col-span-4 flex flex-col justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs animate-customer-pop"
+            data-testid="customer-right-panel"
+            aria-label="Order total, payment summary, and LankaQR"
+            className="col-span-4 h-full min-h-0 overflow-y-auto flex flex-col justify-between gap-2.5 rounded-2xl border border-slate-200 bg-white dark:bg-[#10141c] p-3.5 shadow-xs animate-customer-pop"
           >
-            <div className="space-y-3">
-              {/* Giant Animated Total Display */}
+            <div className="space-y-2.5">
+              {/* Total Amount at Top Right */}
               <div
                 key={`total-${displayTotal}`}
-                className="rounded-2xl bg-black border border-black p-4 sm:p-5 text-right shadow-inner animate-customer-pop"
+                className="rounded-2xl bg-black border border-black p-4 text-right shadow-inner animate-customer-pop"
               >
                 <span className="block text-xs font-extrabold uppercase tracking-widest text-slate-300">
                   {showingCompleted ? 'Total Paid' : 'Total Amount'}
                 </span>
                 <span
                   data-testid="customer-total"
-                  className="mt-1.5 block font-mono text-3xl xl:text-4xl font-extrabold text-white tabular-nums leading-none whitespace-nowrap"
+                  className="mt-1 block font-mono text-2xl lg:text-3xl xl:text-4xl font-extrabold text-white tabular-nums leading-none whitespace-nowrap"
                 >
                   {formatCurrency(displayTotal)}
                 </span>
@@ -587,62 +648,91 @@ export function CustomerDisplayView({
 
               {/* Order Metrics */}
               <div className="rounded-xl border border-slate-200 bg-slate-50 divide-y divide-slate-200">
-                <div className="px-4 py-3 flex items-center justify-between text-sm">
+                <div className="px-3.5 py-2.5 flex items-center justify-between text-xs sm:text-sm">
                   <span className="font-semibold text-slate-700 flex items-center gap-2">
                     <ShoppingBag className="w-4 h-4 text-black" />
                     Items
                   </span>
-                  <span className="font-mono text-lg font-extrabold text-black tabular-nums">
+                  <span className="font-mono text-base font-extrabold text-black tabular-nums">
                     {roundQty(itemCount)}
                   </span>
                 </div>
 
-                <div className="px-4 py-3 flex items-center justify-between text-sm">
+                <div className="px-3.5 py-2.5 flex items-center justify-between text-xs sm:text-sm">
                   <span className="font-semibold text-slate-700">Payment</span>
-                  <span className="rounded-lg bg-white border border-slate-200 px-2.5 py-0.5 font-mono text-xs font-extrabold uppercase text-black">
+                  <span className="rounded-lg bg-white border border-slate-200 px-2 py-0.5 font-mono text-[11px] font-extrabold uppercase text-black">
                     {isOnlinePay ? 'Online Payment' : 'Cash'}
                   </span>
                 </div>
 
                 {!isOnlinePay && cashCollected > 0 && (
-                  <div className="px-4 py-3 flex items-center justify-between text-sm animate-customer-row">
+                  <div className="px-3.5 py-2.5 flex items-center justify-between text-xs sm:text-sm animate-customer-row">
                     <span className="font-semibold text-slate-700">
                       Cash Collected
                     </span>
-                    <span className="font-mono text-lg font-bold text-black tabular-nums">
+                    <span className="font-mono text-base font-bold text-black tabular-nums">
                       {formatCurrency(cashCollected)}
                     </span>
                   </div>
                 )}
               </div>
 
-              {/* Large Return Cash Readout when cash collected is entered */}
               {!isOnlinePay && (cashCollected > 0 || showingCompleted) && (
-                <div className="rounded-2xl bg-slate-100 border-2 border-blue-600 p-4 text-right animate-customer-pop">
-                  <span className="block text-xs font-extrabold uppercase tracking-wider text-slate-600">
+                <div className="rounded-2xl bg-slate-100 border-2 border-blue-600 p-3 text-right animate-customer-pop">
+                  <span className="block text-[11px] font-extrabold uppercase tracking-wider text-slate-600">
                     Return Cash
                   </span>
-                  <span className="mt-1 block font-mono text-3xl sm:text-4xl font-extrabold text-black tabular-nums">
+                  <span className="mt-0.5 block font-mono text-2xl sm:text-3xl font-extrabold text-black tabular-nums">
                     {formatCurrency(returnCash)}
                   </span>
                 </div>
               )}
             </div>
 
-            <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 flex items-center justify-between text-xs text-slate-700">
-              <span>
-                Cashier:{' '}
-                <strong className="text-black font-mono">{CASHIER_NAME}</strong>
-              </span>
-              <span className="font-mono text-black font-semibold">
-                {activeInvoice?.label ?? 'Invoice #1'}
-              </span>
+            {/* Bottom Area: Always-Visible LankaQR + Cashier Footer */}
+            <div className="space-y-2 pt-1">
+              <div
+                data-testid="customer-lanka-qr-card"
+                className="rounded-2xl border border-slate-200 bg-slate-50 p-3 flex flex-col items-center text-center gap-2"
+              >
+                <div className="rounded-xl bg-white p-2 border border-slate-200 shadow-xs">
+                  {!qrImgFailed ? (
+                    <img
+                      src={LANKA_QR_URL}
+                      alt="LankaQR Payment Code"
+                      onError={() => setQrImgFailed(true)}
+                      className="w-28 h-28 sm:w-32 sm:h-32 object-contain"
+                    />
+                  ) : (
+                    <div className="w-28 h-28 flex items-center justify-center text-slate-500">
+                      <QrCode className="w-12 h-12" />
+                    </div>
+                  )}
+                </div>
+                <p className="text-xs sm:text-sm font-extrabold tracking-tight text-black">
+                  {layout?.lankaQrLabel || 'Pay with LankaQR'}
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 flex items-center justify-between text-xs text-slate-700">
+                <span>
+                  Cashier:{' '}
+                  <strong className="text-black font-mono">
+                    {showingCompleted
+                      ? recentCompletedSale.cashierName || activeCashier
+                      : activeCashier}
+                  </strong>
+                </span>
+                <span className="font-mono text-black font-semibold">
+                  {activeInvoice?.label ?? 'Invoice -1'}
+                </span>
+              </div>
             </div>
           </aside>
         )}
       </main>
 
-      {/* Order Closed Happy Face Celebration Overlay (Blurs background, Large Total below) */}
+      {/* Order Closed Celebration Overlay: Held until POS "Done" -> fades to idle in 3s */}
       {showingCompleted && recentCompletedSale && (
         <div
           role="dialog"
@@ -650,52 +740,74 @@ export function CustomerDisplayView({
           data-testid="customer-thankyou-overlay"
           className="fixed inset-0 z-40 flex items-center justify-center bg-black/50 backdrop-blur-md p-6"
         >
-          <div className="relative w-full max-w-xl rounded-3xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#10141c] p-8 sm:p-10 text-center shadow-2xl space-y-6 animate-customer-pop overflow-hidden">
+          <div className="relative w-full max-w-2xl rounded-3xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#10141c] p-7 sm:p-9 text-center shadow-2xl space-y-5 animate-customer-pop overflow-hidden">
             <div className="pointer-events-none absolute -top-16 -left-16 h-44 w-44 rounded-full bg-blue-500/20 blur-2xl animate-ambient-drift" />
             <div className="pointer-events-none absolute -bottom-16 -right-16 h-44 w-44 rounded-full bg-amber-400/20 blur-2xl animate-ambient-drift" />
 
             <div className="relative flex flex-col items-center gap-4">
               <div className="relative">
-                <div className="h-24 w-24 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-lg animate-happy-face">
-                  <Smile className="w-14 h-14 stroke-[2.2]" />
+                <div className="h-20 w-20 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-lg animate-happy-face">
+                  <Smile className="w-12 h-12 stroke-[2.2]" />
                 </div>
-                <Sparkles className="absolute -top-2 -right-2 w-7 h-7 text-amber-500 animate-bounce" />
-                <Sparkles className="absolute -bottom-1 -left-2 w-6 h-6 text-blue-500 animate-pulse" />
+                <Sparkles className="absolute -top-2 -right-2 w-6 h-6 text-amber-500 animate-bounce" />
+                <Sparkles className="absolute -bottom-1 -left-2 w-5 h-5 text-blue-500 animate-pulse" />
               </div>
 
-              <div className="space-y-1.5">
-                <h2 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-black">
+              <div className="space-y-1">
+                <h2 className="text-3xl font-extrabold tracking-tight text-black">
                   Thank You! Come Again!
                 </h2>
                 <p className="font-mono text-xs font-bold text-slate-600 uppercase tracking-wider">
                   Receipt {recentCompletedSale.receiptNumber} ·{' '}
-                  {recentCompletedSale.paymentMethod}
+                  {recentCompletedSale.paymentMethod} · Cashier:{' '}
+                  {recentCompletedSale.cashierName || activeCashier}
                 </p>
               </div>
 
-              <div className="w-full rounded-2xl bg-black border border-black px-6 py-5 shadow-inner space-y-1.5">
-                <span className="block text-xs font-extrabold uppercase tracking-widest text-slate-300">
-                  Total Amount
-                </span>
-                <span
-                  data-testid="customer-closed-total"
-                  className="block font-mono text-4xl sm:text-6xl font-extrabold text-white tabular-nums leading-none"
-                >
-                  {formatCurrency(recentCompletedSale.total)}
-                </span>
-              </div>
-
-              {recentCompletedSale.paymentMethod === 'cash' &&
-                recentCompletedSale.changeDue > 0 && (
-                  <div className="w-full rounded-2xl border-2 border-blue-600 bg-slate-100 px-5 py-3 flex items-center justify-between">
-                    <span className="text-sm font-extrabold uppercase tracking-wide text-slate-700">
-                      Return Cash
+              <div className="w-full grid grid-cols-1 sm:grid-cols-12 gap-3 items-stretch">
+                <div className="sm:col-span-8 flex flex-col justify-between gap-2.5">
+                  <div className="w-full rounded-2xl bg-black border border-black px-5 py-4 shadow-inner space-y-1">
+                    <span className="block text-xs font-extrabold uppercase tracking-widest text-slate-300">
+                      Total Amount
                     </span>
-                    <span className="font-mono text-2xl sm:text-3xl font-extrabold text-black tabular-nums">
-                      {formatCurrency(recentCompletedSale.changeDue)}
+                    <span
+                      data-testid="customer-closed-total"
+                      className="block font-mono text-4xl font-extrabold text-white tabular-nums leading-none"
+                    >
+                      {formatCurrency(recentCompletedSale.total)}
                     </span>
                   </div>
-                )}
+
+                  {recentCompletedSale.paymentMethod === 'cash' &&
+                    recentCompletedSale.changeDue > 0 && (
+                      <div className="w-full rounded-2xl border-2 border-blue-600 bg-slate-100 px-4 py-3 flex items-center justify-between">
+                        <span className="text-xs font-extrabold uppercase tracking-wide text-slate-700">
+                          Return Cash
+                        </span>
+                        <span className="font-mono text-2xl font-extrabold text-black tabular-nums">
+                          {formatCurrency(recentCompletedSale.changeDue)}
+                        </span>
+                      </div>
+                    )}
+                </div>
+
+                <div className="sm:col-span-4 rounded-2xl border border-slate-200 bg-slate-50 p-3 flex flex-col items-center justify-center gap-1.5">
+                  <div className="rounded-lg bg-white p-1.5 border border-slate-200">
+                    {!qrImgFailed ? (
+                      <img
+                        src={LANKA_QR_URL}
+                        alt="Pay with LankaQR"
+                        className="w-24 h-24 object-contain"
+                      />
+                    ) : (
+                      <QrCode className="w-12 h-12 text-slate-500" />
+                    )}
+                  </div>
+                  <span className="text-[11px] font-extrabold text-black">
+                    {layout?.lankaQrLabel || 'Pay with LankaQR'}
+                  </span>
+                </div>
+              </div>
             </div>
           </div>
         </div>

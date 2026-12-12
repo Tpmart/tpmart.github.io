@@ -1,4 +1,5 @@
 import {
+  DEFAULT_PET_TYPES,
   PET_CATEGORIES,
   type AnalyticsRange,
   type AnalyticsSummary,
@@ -14,6 +15,7 @@ import {
   type Sale,
   type StockAdjustment,
   type StoreState,
+  type SystemLogEntry,
   type TodayVsLastWeekReport,
   type TopProductMetric,
 } from '../types/pos.ts';
@@ -113,12 +115,41 @@ export function formatHeaderClock12h(dateInput: Date | string = new Date()): str
   return `${hour12}.${mm}.${ss}${period}`;
 }
 
+export function formatTaskbarClockTime(dateInput: Date | string = new Date()): string {
+  const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
+  const valid = Number.isNaN(d.getTime()) ? new Date() : d;
+  const rawHour = valid.getHours();
+  const period = rawHour >= 12 ? 'PM' : 'AM';
+  const hour12 = rawHour % 12 || 12;
+  const mm = String(valid.getMinutes()).padStart(2, '0');
+  const ss = String(valid.getSeconds()).padStart(2, '0');
+  return `${hour12}:${mm}:${ss} ${period}`;
+}
+
+export function formatTaskbarDate(dateInput: Date | string = new Date()): string {
+  const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
+  const valid = Number.isNaN(d.getTime()) ? new Date() : d;
+  return `${valid.getMonth() + 1}/${valid.getDate()}/${valid.getFullYear()}`;
+}
+
 export function toLocalDateKey(dateInput: Date | string): string {
   const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
+}
+
+export function computeTodaySalesTotal(
+  sales: Sale[],
+  referenceDate: Date | string = new Date(),
+): number {
+  const todayKey = toLocalDateKey(referenceDate);
+  return roundMoney(
+    sales
+      .filter((s) => toLocalDateKey(s.createdAt) === todayKey)
+      .reduce((sum, s) => sum + s.total, 0),
+  );
 }
 
 export function findProductByBarcodeOrSku(
@@ -140,6 +171,12 @@ export function validateStockForCart(
 ): { valid: boolean; errors: string[] } {
   const errors: string[] = [];
   for (const item of items) {
+    if (item.isUnregistered || item.productId.startsWith('custom-')) {
+      if (item.quantity <= 0) {
+        errors.push(`${item.name} quantity must exceed 0.`);
+      }
+      continue;
+    }
     const product = products.find((p) => p.id === item.productId);
     if (!product) {
       errors.push(`${item.name} not in inventory.`);
@@ -155,6 +192,92 @@ export function validateStockForCart(
     }
   }
   return { valid: errors.length === 0, errors };
+}
+
+export interface CustomUnregisteredItemInput {
+  name?: string;
+  price?: number | null;
+  weight?: number | null;
+  weightUnit?: 'g' | 'kg';
+  quantity?: number | null;
+}
+
+export function buildCustomUnregisteredCartItem(
+  input: CustomUnregisteredItemInput,
+): CartItem | null {
+  const rawPrice =
+    input.price !== null && input.price !== undefined && Number.isFinite(input.price)
+      ? Math.max(0, roundMoney(input.price))
+      : 0;
+  const hasPrice =
+    input.price !== null &&
+    input.price !== undefined &&
+    Number.isFinite(input.price) &&
+    input.price > 0;
+
+  const weightUnit = input.weightUnit === 'kg' ? 'kg' : 'g';
+  const rawWeight =
+    input.weight !== null &&
+    input.weight !== undefined &&
+    Number.isFinite(input.weight) &&
+    input.weight > 0
+      ? input.weight
+      : 0;
+  const baseWeightKg =
+    rawWeight > 0
+      ? Math.round(
+          ((weightUnit === 'g' ? rawWeight / 1000 : rawWeight) + Number.EPSILON) *
+            1000000,
+        ) / 1000000
+      : 0;
+  const hasWeight = baseWeightKg > 0;
+
+  const rawQty =
+    input.quantity !== null &&
+    input.quantity !== undefined &&
+    Number.isFinite(input.quantity) &&
+    input.quantity > 0
+      ? roundQty(input.quantity)
+      : 0;
+  const hasQty = rawQty > 0;
+
+  if (!hasPrice && !hasWeight && !hasQty) {
+    return null;
+  }
+
+  const labelName = input.name?.trim() || 'Custom Item';
+  const id = `custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+  if (hasWeight) {
+    const multiplier = hasQty ? rawQty : 1;
+    const totalKg =
+      Math.round((baseWeightKg * multiplier + Number.EPSILON) * 1000000) /
+      1000000;
+    const unitPricePerKg = hasPrice ? rawPrice / baseWeightKg : 0;
+    return {
+      productId: id,
+      barcode: 'CUSTOM',
+      name: labelName,
+      unitPrice: unitPricePerKg,
+      quantity: totalKg,
+      category: 'PET FOOD',
+      isCustomQuantity: true,
+      customUnitKg: 1,
+      isUnregistered: true,
+    };
+  }
+
+  const qty = hasQty ? rawQty : 1;
+  return {
+    productId: id,
+    barcode: 'CUSTOM',
+    name: labelName,
+    unitPrice: hasPrice ? rawPrice : 0,
+    quantity: qty,
+    category: 'PET FOOD',
+    isCustomQuantity: false,
+    isUnregistered: true,
+  };
 }
 
 export interface CartCalculation {
@@ -201,7 +324,7 @@ export function applySaleRecordToState(state: StoreState, sale: Sale): StoreStat
 
   const nextProducts = state.products.map((product) => {
     const soldQty = sale.items
-      .filter((i) => i.productId === product.id)
+      .filter((i) => !i.isUnregistered && i.productId === product.id)
       .reduce((sum, i) => sum + i.quantity, 0);
     if (soldQty <= 0) return product;
     return {
@@ -230,7 +353,7 @@ export function deleteSaleFromState(
   const nextProducts = restoreStock
     ? state.products.map((product) => {
         const soldQty = targetSale.items
-          .filter((i) => i.productId === product.id)
+          .filter((i) => !i.isUnregistered && i.productId === product.id)
           .reduce((sum, i) => sum + i.quantity, 0);
         if (soldQty <= 0) return product;
         return {
@@ -275,6 +398,7 @@ export function reopenSaleAsInvoiceState(
       category: item.category,
       isCustomQuantity: item.isCustomQuantity,
       customUnitKg: item.customUnitKg,
+      isUnregistered: item.isUnregistered,
     })),
     paymentMethod: targetSale.paymentMethod,
     cashTenderedInput:
@@ -284,7 +408,6 @@ export function reopenSaleAsInvoiceState(
     createdAt: new Date().toISOString(),
   };
 
-  // Replace single empty active invoice or append alongside existing non-empty tabs
   const activeInv = existingInvoices.find(
     (inv) => inv.id === restoredState.activeInvoiceId,
   );
@@ -359,6 +482,188 @@ export function applyStockAdjustmentToState(
 
 export function getLowStockProducts(products: Product[]): Product[] {
   return products.filter((p) => roundQty(p.stock) <= roundQty(p.reorderLevel));
+}
+
+export function findNewlyLowStockProducts(
+  prevProducts: Product[],
+  nextProducts: Product[],
+): Product[] {
+  const prevMap = new Map(prevProducts.map((p) => [p.id, p]));
+  const alerted: Product[] = [];
+  for (const nextP of nextProducts) {
+    const prevP = prevMap.get(nextP.id);
+    const nextLow = roundQty(nextP.stock) <= roundQty(nextP.reorderLevel);
+    if (!nextLow) continue;
+    if (!prevP || roundQty(nextP.stock) < roundQty(prevP.stock)) {
+      alerted.push(nextP);
+    }
+  }
+  return alerted;
+}
+
+export function appendSystemLog(
+  existing: SystemLogEntry[] | undefined,
+  input: Omit<SystemLogEntry, 'id' | 'createdAt'> & {
+    id?: string;
+    createdAt?: string;
+  },
+): SystemLogEntry[] {
+  const entry: SystemLogEntry = {
+    id: input.id ?? `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    action: input.action,
+    details: input.details,
+    actor: input.actor || 'Tharushi',
+    createdAt: input.createdAt ?? new Date().toISOString(),
+  };
+  return [entry, ...(Array.isArray(existing) ? existing : [])].slice(0, 100);
+}
+
+export interface RecentDayChip {
+  dateKey: string;
+  label: string;
+  fullLabel: string;
+}
+
+export function getRecentSevenDaysStrip(
+  referenceDate: Date | string = new Date(),
+): RecentDayChip[] {
+  const ref =
+    typeof referenceDate === 'string' ? new Date(referenceDate) : referenceDate;
+  const validRef = Number.isNaN(ref.getTime()) ? new Date() : ref;
+  const chips: RecentDayChip[] = [];
+
+  for (let offset = 6; offset >= 0; offset -= 1) {
+    const d = new Date(
+      validRef.getFullYear(),
+      validRef.getMonth(),
+      validRef.getDate() - offset,
+    );
+    const dateKey = toLocalDateKey(d);
+    const label =
+      offset === 0
+        ? 'Today'
+        : offset === 1
+          ? 'Yesterday'
+          : String(d.getDate());
+    const fullLabel = d.toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    });
+    chips.push({ dateKey, label, fullLabel });
+  }
+  return chips;
+}
+
+export type InvoiceSortOption =
+  | 'newest'
+  | 'oldest'
+  | 'price-desc'
+  | 'price-asc'
+  | 'items-desc';
+
+export type InvoiceTimeOfDayFilter = 'all' | 'morning' | 'afternoon' | 'evening';
+
+export interface InvoiceFilterOptions {
+  dateKey: string; // YYYY-MM-DD or 'ALL'
+  query?: string;
+  productQuery?: string;
+  cashier?: string;
+  paymentMethod?: 'all' | PaymentMethod;
+  timeOfDay?: InvoiceTimeOfDayFilter;
+  minPrice?: number | null;
+  maxPrice?: number | null;
+  sortBy?: InvoiceSortOption;
+}
+
+export function filterAndSortSales(
+  sales: Sale[],
+  opts: InvoiceFilterOptions,
+): Sale[] {
+  const q = opts.query?.trim().toLowerCase() ?? '';
+  const pq = opts.productQuery?.trim().toLowerCase() ?? '';
+  const cashierQ = opts.cashier?.trim().toLowerCase() ?? '';
+
+  const filtered = sales.filter((sale) => {
+    if (opts.dateKey !== 'ALL' && toLocalDateKey(sale.createdAt) !== opts.dateKey) {
+      return false;
+    }
+    if (
+      opts.paymentMethod &&
+      opts.paymentMethod !== 'all' &&
+      sale.paymentMethod !== opts.paymentMethod
+    ) {
+      return false;
+    }
+    if (
+      cashierQ &&
+      cashierQ !== 'all' &&
+      sale.cashierName.trim().toLowerCase() !== cashierQ
+    ) {
+      return false;
+    }
+    if (opts.timeOfDay && opts.timeOfDay !== 'all') {
+      const hr = new Date(sale.createdAt).getHours();
+      if (opts.timeOfDay === 'morning' && hr >= 12) return false;
+      if (opts.timeOfDay === 'afternoon' && (hr < 12 || hr >= 17)) return false;
+      if (opts.timeOfDay === 'evening' && hr < 17) return false;
+    }
+    if (
+      opts.minPrice !== null &&
+      opts.minPrice !== undefined &&
+      Number.isFinite(opts.minPrice) &&
+      sale.total < opts.minPrice
+    ) {
+      return false;
+    }
+    if (
+      opts.maxPrice !== null &&
+      opts.maxPrice !== undefined &&
+      Number.isFinite(opts.maxPrice) &&
+      sale.total > opts.maxPrice
+    ) {
+      return false;
+    }
+    if (
+      pq &&
+      !sale.items.some(
+        (item) =>
+          item.name.toLowerCase().includes(pq) ||
+          item.barcode.toLowerCase().includes(pq),
+      )
+    ) {
+      return false;
+    }
+    if (q) {
+      const match =
+        sale.receiptNumber.toLowerCase().includes(q) ||
+        sale.cashierName.toLowerCase().includes(q) ||
+        sale.items.some(
+          (item) =>
+            item.name.toLowerCase().includes(q) ||
+            item.barcode.toLowerCase().includes(q),
+        );
+      if (!match) return false;
+    }
+    return true;
+  });
+
+  const sortBy = opts.sortBy ?? 'newest';
+  return [...filtered].sort((a, b) => {
+    if (sortBy === 'oldest') {
+      return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+    }
+    if (sortBy === 'price-desc') {
+      return b.total - a.total;
+    }
+    if (sortBy === 'price-asc') {
+      return a.total - b.total;
+    }
+    if (sortBy === 'items-desc') {
+      return b.items.length - a.items.length;
+    }
+    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+  });
 }
 
 export function filterSalesByRange(
@@ -512,6 +817,7 @@ function computeDeltaPercent(current: number, baseline: number): number | null {
 export function computeTodayVsLastWeekComparison(
   sales: Sale[],
   referenceNowIso?: string,
+  categoriesList: string[] = PET_CATEGORIES,
 ): TodayVsLastWeekReport {
   const refDate = referenceNowIso ? new Date(referenceNowIso) : new Date();
   const todayDateKey = toLocalDateKey(refDate);
@@ -546,7 +852,10 @@ export function computeTodayVsLastWeekComparison(
   const lastWeekDailyAvg = summarizeSnapshot(lastWeekSales, 7);
   const sameDayLastWeek = summarizeSnapshot(sameDayLastWeekSales, 1);
 
-  const categoryComparison: CategoryComparisonMetric[] = PET_CATEGORIES.map(
+  const categories =
+    categoriesList.length > 0 ? categoriesList : PET_CATEGORIES;
+
+  const categoryComparison: CategoryComparisonMetric[] = categories.map(
     (category) => {
       const todayCat = roundMoney(
         todaySales.reduce(
@@ -634,7 +943,7 @@ export function generateSalesCsv(sales: Sale[]): string {
 
 export function generateTodayVsLastWeekCsv(report: TodayVsLastWeekReport): string {
   const rows: Array<Array<string | number>> = [
-    ['tpmart POS - Today vs Last Week Sales Analysis'],
+    ['Tharushi Pet Mart POS - Today vs Last Week Sales Analysis'],
     ['Today Date', report.todayDateKey, 'Same Day Last Week', report.sameDayLastWeekDateKey],
     [],
     [
@@ -693,13 +1002,13 @@ export function generateTodayVsLastWeekCsv(report: TodayVsLastWeekReport): strin
 export function createNextInvoiceLabel(existing: InvoiceDraft[]): string {
   let maxNum = 0;
   for (const inv of existing) {
-    const match = inv.label.match(/Invoice\s*#(\d+)/i);
+    const match = inv.label.match(/Invoice\s*[#-]\s*(\d+)/i);
     if (match) {
       const n = Number.parseInt(match[1], 10);
       if (n > maxNum) maxNum = n;
     }
   }
-  return `Invoice #${maxNum + 1}`;
+  return `Invoice -${maxNum + 1}`;
 }
 
 export function createEmptyInvoiceDraft(
@@ -839,7 +1148,6 @@ export function mergeOfflineInvoicesWithoutCollision(
       continue;
     }
 
-    // Local draft ID doesn't exist on server (e.g., created while disconnected or closed elsewhere)
     if (
       merged.length === 1 &&
       !hasInvoiceEnteredValues(merged[0]) &&
@@ -889,3 +1197,32 @@ export function computeSquareCropRect(
   return { sx, sy, size };
 }
 
+export function getStoreCategories(state?: Pick<StoreState, 'categories' | 'products'>): string[] {
+  const base =
+    Array.isArray(state?.categories) && state.categories.length > 0
+      ? state.categories
+      : [...PET_CATEGORIES];
+  const seen = new Set(base);
+  for (const prod of state?.products ?? []) {
+    if (prod.category && !seen.has(prod.category)) {
+      base.push(prod.category);
+      seen.add(prod.category);
+    }
+  }
+  return base;
+}
+
+export function getStorePetTypes(state?: Pick<StoreState, 'petTypes' | 'products'>): string[] {
+  const base =
+    Array.isArray(state?.petTypes) && state.petTypes.length > 0
+      ? [...state.petTypes]
+      : [...DEFAULT_PET_TYPES];
+  const seen = new Set(base);
+  for (const prod of state?.products ?? []) {
+    if (prod.petType && !seen.has(prod.petType)) {
+      base.push(prod.petType);
+      seen.add(prod.petType);
+    }
+  }
+  return base;
+}

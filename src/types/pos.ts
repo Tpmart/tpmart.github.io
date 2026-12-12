@@ -1,4 +1,4 @@
-export type PetCategory =
+export type DefaultPetCategory =
   | 'CAT FOOD'
   | 'DOG FOOD'
   | 'PUPPY FOOD'
@@ -7,7 +7,9 @@ export type PetCategory =
   | 'PET SUPPLEMENT'
   | 'VETERINARY PRODUCT';
 
-export const PET_CATEGORIES: PetCategory[] = [
+export type PetCategory = DefaultPetCategory | (string & {});
+
+export const PET_CATEGORIES: DefaultPetCategory[] = [
   'CAT FOOD',
   'DOG FOOD',
   'PUPPY FOOD',
@@ -17,7 +19,54 @@ export const PET_CATEGORIES: PetCategory[] = [
   'VETERINARY PRODUCT',
 ];
 
+export const DEFAULT_PET_TYPES: string[] = ['Dog', 'Cat', 'All Pets'];
+
 export type PaymentMethod = 'cash' | 'online';
+
+export type AppNavViewId =
+  | 'pos'
+  | 'history'
+  | 'invoices'
+  | 'inventory'
+  | 'stock'
+  | 'analytics'
+  | 'scanner'
+  | 'customer'
+  | 'maintain';
+
+export interface NavTabConfig {
+  id: AppNavViewId;
+  label: string;
+  icon: string;
+  color: string;
+  visible: boolean;
+}
+
+export interface LayoutConfig {
+  posBrandName: string;
+  receiptShopName: string;
+  customerWelcomeTitle: string;
+  customerWelcomeSubtitle: string;
+  searchPlaceholder: string;
+  categoriesTitle: string;
+  invoiceCashierLabel: string;
+  closeSaleButtonText: string;
+  lankaQrLabel: string;
+  accentColor: string;
+  navTabs: NavTabConfig[];
+}
+
+export interface SystemLogEntry {
+  id: string;
+  action: string;
+  details: string;
+  actor: string;
+  createdAt: string;
+}
+
+export interface AuthUser {
+  username: 'Tharushi' | 'Nimali' | string;
+}
 
 export interface Product {
   id: string;
@@ -25,7 +74,7 @@ export interface Product {
   barcode: string;
   name: string;
   category: PetCategory;
-  petType: 'Dog' | 'Cat' | 'All Pets';
+  petType: string;
   price: number;
   stock: number;
   reorderLevel: number;
@@ -45,6 +94,7 @@ export interface CartItem {
   category: PetCategory;
   isCustomQuantity?: boolean;
   customUnitKg?: number;
+  isUnregistered?: boolean;
 }
 
 export interface InvoiceDraft {
@@ -66,6 +116,7 @@ export interface SaleItem {
   lineTotal: number;
   isCustomQuantity?: boolean;
   customUnitKg?: number;
+  isUnregistered?: boolean;
 }
 
 export interface Sale {
@@ -100,6 +151,11 @@ export interface StoreState {
   storeAddress: string;
   storePhone: string;
   taxRate: number;
+  activeCashierName?: string;
+  categories?: string[];
+  petTypes?: string[];
+  layoutConfig?: LayoutConfig;
+  systemLogs?: SystemLogEntry[];
   products: Product[];
   sales: Sale[];
   stockAdjustments: StockAdjustment[];

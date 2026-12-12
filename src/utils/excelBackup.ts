@@ -1,11 +1,13 @@
 import * as XLSX from 'xlsx';
 import {
+  createDefaultLayoutConfig,
   createDefaultSeedInvoice,
   createInitialStoreState,
   STORE_LOGO_URL,
   STORE_SCHEMA_VERSION,
-} from '../data/seed';
+} from '../data/seed.ts';
 import {
+  DEFAULT_PET_TYPES,
   PET_CATEGORIES,
   type CartItem,
   type InvoiceDraft,
@@ -16,16 +18,17 @@ import {
   type SaleItem,
   type StockAdjustment,
   type StoreState,
-} from '../types/pos';
-import { formatReceiptFilenameTimestamp, roundMoney, roundQty } from './posLogic';
-import type { ThemeMode } from './themeCookie';
+} from '../types/pos.ts';
+import { formatReceiptFilenameTimestamp, roundMoney, roundQty } from './posLogic.ts';
+import type { ThemeMode } from './themeCookie.ts';
 
 const IMAGE_CHUNK_SIZE = 24000;
 
 function asCategory(val: unknown): PetCategory {
-  const s = String(val ?? '').trim().toUpperCase();
-  const match = PET_CATEGORIES.find((c) => c === s);
-  return match ?? 'PET FOOD';
+  const s = String(val ?? '').trim();
+  if (!s) return 'PET FOOD';
+  const match = PET_CATEGORIES.find((c) => c.toUpperCase() === s.toUpperCase());
+  return match ?? s;
 }
 
 function asBool(val: unknown): boolean {
@@ -177,8 +180,8 @@ export function parseMasterBackupPayload(
     throw new Error('Invalid Master Backup file: missing store catalog/sales');
   }
 
-  if (!Array.isArray(candidateStore.products) || candidateStore.products.length === 0) {
-    throw new Error('Master Backup contains no products');
+  if (!Array.isArray(candidateStore.products)) {
+    throw new Error('Master Backup contains invalid products list');
   }
 
   const products: Product[] = candidateStore.products.map((p) => ({
@@ -207,6 +210,20 @@ export function parseMasterBackupPayload(
           ? candidateStore.storePhone
           : fallback.storePhone,
       taxRate: 0,
+      activeCashierName:
+        candidateStore.activeCashierName || fallback.activeCashierName,
+      categories:
+        Array.isArray(candidateStore.categories) && candidateStore.categories.length > 0
+          ? candidateStore.categories
+          : fallback.categories ?? [...PET_CATEGORIES],
+      petTypes:
+        Array.isArray(candidateStore.petTypes) && candidateStore.petTypes.length > 0
+          ? candidateStore.petTypes
+          : fallback.petTypes ?? [...DEFAULT_PET_TYPES],
+      layoutConfig: candidateStore.layoutConfig ?? fallback.layoutConfig ?? createDefaultLayoutConfig(),
+      systemLogs: Array.isArray(candidateStore.systemLogs)
+        ? candidateStore.systemLogs.slice(0, 100)
+        : [],
       products,
       sales: Array.isArray(candidateStore.sales) ? candidateStore.sales : [],
       stockAdjustments: Array.isArray(candidateStore.stockAdjustments)
@@ -221,6 +238,7 @@ export function parseMasterBackupPayload(
 export async function exportMasterBackupFile(
   state: StoreState,
   theme?: ThemeMode,
+  prefix = 'tpmart-pos-master',
 ): Promise<void> {
   if (typeof window === 'undefined') return;
   const { embeddedPhotos, storeLogoDataUrl } = await collectEmbeddedPhotos(
@@ -237,7 +255,7 @@ export async function exportMasterBackupFile(
   const stamp = formatReceiptFilenameTimestamp(new Date());
   const a = document.createElement('a');
   a.href = url;
-  a.download = `tpmart-pos-master-${stamp}.json`;
+  a.download = `${prefix}-${stamp}.json`;
   a.style.display = 'none';
   document.body.appendChild(a);
   a.click();
@@ -257,6 +275,9 @@ export function buildStoreBackupSheets(
     { key: 'storePhone', value: state.storePhone },
     { key: 'taxRate', value: state.taxRate },
     { key: 'activeInvoiceId', value: state.activeInvoiceId },
+    { key: 'categoriesJson', value: JSON.stringify(state.categories ?? PET_CATEGORIES) },
+    { key: 'petTypesJson', value: JSON.stringify(state.petTypes ?? DEFAULT_PET_TYPES) },
+    { key: 'layoutConfigJson', value: JSON.stringify(state.layoutConfig ?? createDefaultLayoutConfig()) },
     { key: 'exportedAt', value: exportedAt },
   ];
 
@@ -320,6 +341,7 @@ export function buildStoreBackupSheets(
         lineTotal: item.lineTotal,
         isCustomQuantity: Boolean(item.isCustomQuantity),
         customUnitKg: item.customUnitKg ?? '',
+        isUnregistered: Boolean(item.isUnregistered),
       });
     }
   }
@@ -356,6 +378,7 @@ export function buildStoreBackupSheets(
         category: item.category,
         isCustomQuantity: Boolean(item.isCustomQuantity),
         customUnitKg: item.customUnitKg ?? '',
+        isUnregistered: Boolean(item.isUnregistered),
       });
     }
   }
@@ -416,7 +439,7 @@ export function parseStoreBackupSheets(
         barcode: asStr(r.barcode, asStr(r.sku)).trim(),
         name: asStr(r.name).trim(),
         category: asCategory(r.category),
-        petType: asStr(r.petType, 'All Pets') as Product['petType'],
+        petType: asStr(r.petType, 'All Pets'),
         price: roundMoney(Math.max(0.01, asNum(r.price, 0))),
         stock: isCustom ? roundQty(Math.max(0, asNum(r.stock, 0))) : Math.max(0, Math.floor(asNum(r.stock, 0))),
         reorderLevel: isCustom
@@ -447,6 +470,7 @@ export function parseStoreBackupSheets(
       lineTotal: roundMoney(asNum(r.lineTotal, 0)),
       isCustomQuantity: isCustom,
       customUnitKg: isCustom && customKgRaw > 0 ? customKgRaw : undefined,
+      isUnregistered: asBool(r.isUnregistered),
     });
     saleItemsMap.set(saleId, list);
   }
@@ -461,7 +485,7 @@ export function parseStoreBackupSheets(
         id,
         receiptNumber: asStr(r.receiptNumber).trim(),
         createdAt: asStr(r.createdAt, new Date().toISOString()),
-        cashierName: asStr(r.cashierName, 'tharushi').trim() || 'tharushi',
+        cashierName: asStr(r.cashierName, 'Tharushi').trim() || 'Tharushi',
         items: saleItemsMap.get(id) ?? [],
         subtotal: roundMoney(asNum(r.subtotal, 0)),
         taxRate: 0,
@@ -502,6 +526,7 @@ export function parseStoreBackupSheets(
       category: asCategory(r.category),
       isCustomQuantity: isCustom,
       customUnitKg: isCustom && customKgRaw > 0 ? customKgRaw : undefined,
+      isUnregistered: asBool(r.isUnregistered),
     });
     invItemsMap.set(invoiceId, list);
   }
@@ -514,7 +539,7 @@ export function parseStoreBackupSheets(
         asStr(r.paymentMethod).toLowerCase() === 'online' ? 'online' : 'cash';
       return {
         id,
-        label: asStr(r.label, `Invoice #${index + 1}`),
+        label: asStr(r.label, `Invoice -${index + 1}`),
         items: invItemsMap.get(id) ?? [],
         paymentMethod: pm,
         cashTenderedInput: asStr(r.cashTenderedInput, ''),
@@ -529,12 +554,33 @@ export function parseStoreBackupSheets(
     ? rawActiveId
     : invoices[0].id;
 
+  let categories = fallback.categories ?? [...PET_CATEGORIES];
+  let petTypes = fallback.petTypes ?? [...DEFAULT_PET_TYPES];
+  let layoutConfig = fallback.layoutConfig ?? createDefaultLayoutConfig();
+  try {
+    const rawCats = metaMap.get('categoriesJson');
+    if (rawCats) categories = JSON.parse(rawCats) as string[];
+  } catch {}
+  try {
+    const rawPets = metaMap.get('petTypesJson');
+    if (rawPets) petTypes = JSON.parse(rawPets) as string[];
+  } catch {}
+  try {
+    const rawLayout = metaMap.get('layoutConfigJson');
+    if (rawLayout) layoutConfig = JSON.parse(rawLayout);
+  } catch {}
+
   return {
     schemaVersion: STORE_SCHEMA_VERSION,
     storeName: metaMap.get('storeName') || fallback.storeName,
     storeAddress: metaMap.get('storeAddress') || fallback.storeAddress,
     storePhone: metaMap.get('storePhone') ?? fallback.storePhone,
     taxRate: 0,
+    activeCashierName: fallback.activeCashierName,
+    categories,
+    petTypes,
+    layoutConfig,
+    systemLogs: fallback.systemLogs ?? [],
     products: products.length > 0 ? products : fallback.products,
     sales,
     stockAdjustments,

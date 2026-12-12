@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import {
-  Barcode,
   Database,
   Edit3,
   FileSpreadsheet,
@@ -9,12 +8,14 @@ import {
   Plus,
   Printer,
   Search,
+  ShieldAlert,
   SlidersHorizontal,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import {
+  DEFAULT_PET_TYPES,
   PET_CATEGORIES,
   type PetCategory,
   type Product,
@@ -34,9 +35,17 @@ import { BarcodeSvg } from './BarcodeSvg';
 interface ManagerInventoryViewProps {
   products: Product[];
   stockAdjustments: StockAdjustment[];
+  categories?: string[];
+  petTypes?: string[];
   storeState: StoreState;
   theme?: ThemeMode;
-  onRestoreStore: (restored: StoreState, restoredTheme?: ThemeMode) => Promise<void>;
+  onRestoreStore: (
+    restored: StoreState,
+    restoredTheme?: ThemeMode,
+    onProgress?: (percent: number, label: string) => void,
+  ) => Promise<void>;
+  onRestoreProgress?: (percent: number, label: string) => void;
+  onRequestAdminAction?: (action: 'format' | 'clear-sales') => void;
   onSaveProduct: (product: Product) => void;
   onDeleteProduct: (productId: string) => void;
   onAdjustStock: (input: {
@@ -49,13 +58,21 @@ interface ManagerInventoryViewProps {
 export function ManagerInventoryView({
   products,
   stockAdjustments,
+  categories,
+  petTypes,
   storeState,
   theme = 'light',
   onRestoreStore,
+  onRestoreProgress,
+  onRequestAdminAction,
   onSaveProduct,
   onDeleteProduct,
   onAdjustStock,
 }: ManagerInventoryViewProps) {
+  const categoryList =
+    categories && categories.length > 0 ? categories : [...PET_CATEGORIES];
+  const petTypeList =
+    petTypes && petTypes.length > 0 ? petTypes : [...DEFAULT_PET_TYPES];
   const [search, setSearch] = useState('');
   const [stockFilter, setStockFilter] = useState<'all' | 'low' | 'out'>('all');
   const [editingProduct, setEditingProduct] = useState<Partial<Product> | null>(
@@ -100,8 +117,8 @@ export function ManagerInventoryView({
       sku: code,
       barcode: code,
       name: '',
-      category: 'DOG FOOD',
-      petType: 'Dog',
+      category: categoryList[0] ?? 'DOG FOOD',
+      petType: petTypeList[0] ?? 'Dog',
       price: 1000,
       stock: 15,
       reorderLevel: 5,
@@ -271,9 +288,11 @@ export function ManagerInventoryView({
     if (!file) return;
     setBackupBusy(true);
     setBackupStatus(null);
+    onRestoreProgress?.(15, 'Reading backup file...');
     try {
       const result = await importStoreBackupFile(file, storeState);
-      await onRestoreStore(result.state, result.theme);
+      onRestoreProgress?.(45, 'Validating products, sales & layout...');
+      await onRestoreStore(result.state, result.theme, onRestoreProgress);
       setBackupStatus({
         type: 'success',
         message: `Restored ${result.state.products.length} items and ${result.state.sales.length} invoices from ${
@@ -333,6 +352,27 @@ export function ManagerInventoryView({
               }}
             />
           </label>
+
+          {onRequestAdminAction && (
+            <>
+              <button
+                type="button"
+                onClick={() => onRequestAdminAction('clear-sales')}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-extrabold text-amber-900 hover:bg-amber-100 transition-colors whitespace-nowrap shrink-0 shadow-xs"
+              >
+                <Trash2 className="w-3.5 h-3.5 text-amber-700" />
+                Clear Sales
+              </button>
+              <button
+                type="button"
+                onClick={() => onRequestAdminAction('format')}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-extrabold text-red-700 hover:bg-red-600 hover:text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
+              >
+                <ShieldAlert className="w-3.5 h-3.5" />
+                Format DB
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -523,7 +563,7 @@ export function ManagerInventoryView({
                             aria-label={`Barcode for ${p.name}`}
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-black hover:border-blue-500"
                           >
-                            <Barcode className="w-3 h-3 text-slate-700" />
+                            <Package className="w-3 h-3 text-slate-700" />
                             Label
                           </button>
                           <button
@@ -742,7 +782,7 @@ export function ManagerInventoryView({
                   </label>
                   <select
                     id="prod-category"
-                    value={editingProduct.category ?? 'DOG FOOD'}
+                    value={editingProduct.category ?? categoryList[0] ?? 'DOG FOOD'}
                     onChange={(e) =>
                       setEditingProduct({
                         ...editingProduct,
@@ -751,7 +791,12 @@ export function ManagerInventoryView({
                     }
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-black focus:border-blue-600 focus:outline-none"
                   >
-                    {PET_CATEGORIES.map((c) => (
+                    {Array.from(
+                      new Set([
+                        ...categoryList,
+                        ...(editingProduct.category ? [editingProduct.category] : []),
+                      ]),
+                    ).map((c) => (
                       <option key={c} value={c}>
                         {c}
                       </option>
@@ -768,7 +813,7 @@ export function ManagerInventoryView({
                   </label>
                   <select
                     id="prod-pet-type"
-                    value={editingProduct.petType ?? 'Dog'}
+                    value={editingProduct.petType ?? petTypeList[0] ?? 'Dog'}
                     onChange={(e) =>
                       setEditingProduct({
                         ...editingProduct,
@@ -777,9 +822,16 @@ export function ManagerInventoryView({
                     }
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-black focus:border-blue-600 focus:outline-none"
                   >
-                    <option value="Dog">Dog</option>
-                    <option value="Cat">Cat</option>
-                    <option value="All Pets">All Pets</option>
+                    {Array.from(
+                      new Set([
+                        ...petTypeList,
+                        ...(editingProduct.petType ? [editingProduct.petType] : []),
+                      ]),
+                    ).map((pt) => (
+                      <option key={pt} value={pt}>
+                        {pt}
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>

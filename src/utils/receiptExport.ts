@@ -39,6 +39,28 @@ function wrapTextLines(
   return lines.length > 0 ? lines : [text];
 }
 
+function resolveUnifiedReceiptHeader(storeInfo: {
+  storeName: string;
+  storeAddress: string;
+  storePhone: string;
+}): { title: string; subtitle: string | null } {
+  const rawName = (storeInfo.storeName || 'Tharushi Pet Mart').trim();
+  const title = rawName.replace(/\s+POS$/i, '').trim() || 'Tharushi Pet Mart';
+  const contactParts = [
+    storeInfo.storeAddress &&
+    storeInfo.storeAddress.trim().toLowerCase() !== title.toLowerCase() &&
+    storeInfo.storeAddress.trim().toLowerCase() !== rawName.toLowerCase()
+      ? storeInfo.storeAddress.trim()
+      : '',
+    storeInfo.storePhone ? storeInfo.storePhone.trim() : '',
+  ].filter(Boolean);
+
+  return {
+    title: title.toUpperCase(),
+    subtitle: contactParts.length > 0 ? contactParts.join(' · ') : null,
+  };
+}
+
 export async function downloadReceiptJpg(
   sale: Sale,
   storeInfo: { storeName: string; storeAddress: string; storePhone: string },
@@ -47,12 +69,12 @@ export async function downloadReceiptJpg(
   if (typeof document === 'undefined') return;
   try {
     const logoImg = await loadImageElement(logoUrl);
+    const { title, subtitle } = resolveUnifiedReceiptHeader(storeInfo);
 
     const width = 560;
     const padX = 32;
     const contentW = width - padX * 2;
 
-    // Pre-calculate item line count for exact canvas height
     const measureCanvas = document.createElement('canvas');
     const mCtx = measureCanvas.getContext('2d');
     let itemLinesCount = 0;
@@ -66,7 +88,7 @@ export async function downloadReceiptJpg(
       itemLinesCount = sale.items.length * 2;
     }
 
-    const headerHeight = logoImg ? 188 : 90;
+    const headerHeight = (logoImg ? 186 : 82) + (subtitle ? 20 : 0);
     const metaHeight = 104;
     const itemsHeight = Math.max(60, itemLinesCount * 24 + 24);
     const totalsHeight = 165;
@@ -79,30 +101,30 @@ export async function downloadReceiptJpg(
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    // Crisp white thermal receipt background
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, width, totalHeight);
 
-    let y = 26;
+    let y = 24;
 
     if (logoImg) {
-      const logoSize = 96;
+      const logoSize = 90;
       ctx.drawImage(logoImg, (width - logoSize) / 2, y, logoSize, logoSize);
-      y += logoSize + 14;
+      y += logoSize + 24;
     }
 
     ctx.fillStyle = '#0f172a';
     ctx.textAlign = 'center';
     ctx.font = 'bold 24px "Plus Jakarta Sans", sans-serif';
-    ctx.fillText('THARUSHI PET MART', width / 2, y);
+    ctx.fillText(title, width / 2, y);
     y += 22;
 
-    ctx.fillStyle = '#475569';
-    ctx.font = '600 14px "DM Sans", sans-serif';
-    ctx.fillText(storeInfo.storeName, width / 2, y);
-    y += 20;
+    if (subtitle) {
+      ctx.fillStyle = '#475569';
+      ctx.font = '600 13px "DM Sans", sans-serif';
+      ctx.fillText(subtitle, width / 2, y);
+      y += 20;
+    }
 
-    // Dashed divider
     const drawDivider = (atY: number) => {
       ctx.save();
       ctx.strokeStyle = '#cbd5e1';
@@ -204,7 +226,7 @@ export async function downloadReceiptJpg(
     ctx.textAlign = 'center';
     ctx.font = '600 14px "DM Sans", sans-serif';
     ctx.fillStyle = '#475569';
-    ctx.fillText('Thank you for shopping at Tharushi Pet Mart', width / 2, y);
+    ctx.fillText('Thank you for shopping with us', width / 2, y);
 
     const jpgUrl = canvas.toDataURL('image/jpeg', 0.95);
     const stamp = formatReceiptFilenameTimestamp(new Date());
@@ -228,6 +250,7 @@ export async function downloadReceiptPdf(
   if (typeof document === 'undefined') return;
   try {
     const logoImg = await loadImageElement(logoUrl);
+    const { title, subtitle } = resolveUnifiedReceiptHeader(storeInfo);
     const estimatedHeight = Math.max(135, 92 + sale.items.length * 14);
     const doc = new jsPDF({
       orientation: 'portrait',
@@ -251,7 +274,7 @@ export async function downloadReceiptPdf(
           cCtx.fillRect(0, 0, c.width, c.height);
           cCtx.drawImage(logoImg, 0, 0, c.width, c.height);
           const dataUrl = c.toDataURL('image/jpeg', 0.92);
-          doc.addImage(dataUrl, 'JPEG', (pageW - 20) / 2, y, 20, 20);
+          doc.addImage(dataUrl, 'JPEG', (pageW - 18) / 2, y, 18, 18);
           y += 23;
         }
       } catch {
@@ -261,13 +284,15 @@ export async function downloadReceiptPdf(
 
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(11);
-    doc.text('THARUSHI PET MART', pageW / 2, y, { align: 'center' });
+    doc.text(title, pageW / 2, y, { align: 'center' });
     y += 4.5;
 
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8);
-    doc.text(storeInfo.storeName, pageW / 2, y, { align: 'center' });
-    y += 4;
+    if (subtitle) {
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.5);
+      doc.text(subtitle, pageW / 2, y, { align: 'center' });
+      y += 4;
+    }
 
     doc.setDrawColor(180);
     doc.line(left, y, right, y);
@@ -327,7 +352,7 @@ export async function downloadReceiptPdf(
 
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.5);
-    doc.text('Thank you for shopping at Tharushi Pet Mart', pageW / 2, y, {
+    doc.text('Thank you for shopping with us', pageW / 2, y, {
       align: 'center',
     });
 

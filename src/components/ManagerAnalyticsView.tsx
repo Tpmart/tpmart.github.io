@@ -5,6 +5,7 @@ import {
   Database,
   Download,
   FileSpreadsheet,
+  Trash2,
   TrendingDown,
   TrendingUp,
   Upload,
@@ -27,9 +28,16 @@ import {
 interface ManagerAnalyticsViewProps {
   sales: Sale[];
   products: Product[];
+  categories?: string[];
   storeState: StoreState;
   theme?: ThemeMode;
-  onRestoreStore: (restored: StoreState, restoredTheme?: ThemeMode) => Promise<void>;
+  onRestoreStore: (
+    restored: StoreState,
+    restoredTheme?: ThemeMode,
+    onProgress?: (percent: number, label: string) => void,
+  ) => Promise<void>;
+  onRestoreProgress?: (percent: number, label: string) => void;
+  onRequestAdminAction?: (action: 'format' | 'clear-sales') => void;
   onNavigateInventory: () => void;
 }
 
@@ -66,9 +74,12 @@ function DeltaBadge({ pct }: { pct: number | null }) {
 export function ManagerAnalyticsView({
   sales,
   products,
+  categories,
   storeState,
   theme = 'light',
   onRestoreStore,
+  onRestoreProgress,
+  onRequestAdminAction,
   onNavigateInventory,
 }: ManagerAnalyticsViewProps) {
   const [range, setRange] = useState<AnalyticsRange>('7d');
@@ -79,7 +90,7 @@ export function ManagerAnalyticsView({
   const [backupBusy, setBackupBusy] = useState(false);
 
   const analytics = computeSalesAnalytics(sales, range);
-  const comparison = computeTodayVsLastWeekComparison(sales);
+  const comparison = computeTodayVsLastWeekComparison(sales, undefined, categories);
   const lowStockCount = products.filter(
     (p) => p.stock <= p.reorderLevel,
   ).length;
@@ -152,9 +163,11 @@ export function ManagerAnalyticsView({
     if (!file) return;
     setBackupBusy(true);
     setBackupStatus(null);
+    onRestoreProgress?.(15, 'Reading backup file...');
     try {
       const result = await importStoreBackupFile(file, storeState);
-      await onRestoreStore(result.state, result.theme);
+      onRestoreProgress?.(45, 'Validating products, sales & layout...');
+      await onRestoreStore(result.state, result.theme, onRestoreProgress);
       setBackupStatus({
         type: 'success',
         message: `Restored ${result.state.products.length} items and ${result.state.sales.length} invoices from ${
@@ -232,6 +245,17 @@ export function ManagerAnalyticsView({
             <Download className="w-3.5 h-3.5 text-black" />
             All Sales CSV
           </button>
+
+          {onRequestAdminAction && (
+            <button
+              type="button"
+              onClick={() => onRequestAdminAction('clear-sales')}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-extrabold text-amber-900 hover:bg-amber-100 transition-colors whitespace-nowrap shrink-0 shadow-xs"
+            >
+              <Trash2 className="w-3.5 h-3.5 text-amber-700" />
+              Clear Sales
+            </button>
+          )}
         </div>
       </div>
 

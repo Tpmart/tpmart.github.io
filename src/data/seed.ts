@@ -1,12 +1,51 @@
-import type { InvoiceDraft, Product, StoreState } from '../types/pos.ts';
+import {
+  DEFAULT_PET_TYPES,
+  PET_CATEGORIES,
+  type InvoiceDraft,
+  type LayoutConfig,
+  type NavTabConfig,
+  type Product,
+  type StoreState,
+} from '../types/pos.ts';
 
-export const STORE_SCHEMA_VERSION = 2;
-export const CASHIER_NAME = 'tharushi';
+export const STORE_SCHEMA_VERSION = 3;
+export const CASHIER_NAME = 'Tharushi';
 export const STORE_LOGO_URL = '/assets/aistudio/images_f7c6c748.jpg';
+export const LANKA_QR_URL = '/assets/aistudio/HelaPos_static_qr_1797021020012_ebf718d8.png';
 
 const IMG_CARE = '/src/assets/images/pet_grooming_kit_1796393156409.jpg';
 const IMG_SUPPLEMENT = '/src/assets/images/pet_supplement_powder_1796914027677.jpg';
 const IMG_VET = '/src/assets/images/vet_pet_medicine_1796914028830.jpg';
+
+export function createDefaultNavTabs(): NavTabConfig[] {
+  return [
+    { id: 'pos', label: 'POS', icon: 'ShoppingCart', color: '#2563eb', visible: true },
+    { id: 'history', label: 'History', icon: 'History', color: '#2563eb', visible: true },
+    { id: 'invoices', label: 'Invoices', icon: 'FileText', color: '#2563eb', visible: true },
+    { id: 'inventory', label: 'Inventory', icon: 'Package', color: '#2563eb', visible: true },
+    { id: 'stock', label: 'Stock', icon: 'Boxes', color: '#2563eb', visible: true },
+    { id: 'analytics', label: 'Analytics', icon: 'BarChart3', color: '#2563eb', visible: true },
+    { id: 'scanner', label: 'Scanner', icon: 'Smartphone', color: '#2563eb', visible: true },
+    { id: 'customer', label: 'Customer', icon: 'Monitor', color: '#2563eb', visible: true },
+    { id: 'maintain', label: 'Maintain', icon: 'Sliders', color: '#2563eb', visible: true },
+  ];
+}
+
+export function createDefaultLayoutConfig(): LayoutConfig {
+  return {
+    posBrandName: 'Tharushi Pet Mart POS',
+    receiptShopName: 'Tharushi Pet Mart',
+    customerWelcomeTitle: 'Welcome to Tharushi Pet Mart',
+    customerWelcomeSubtitle: 'Ready for next order',
+    searchPlaceholder: 'Barcode / Item (F2) · Arrow keys to jump · Enter to add',
+    categoriesTitle: 'Menu Categories',
+    invoiceCashierLabel: 'Cashier',
+    closeSaleButtonText: 'Close Sale',
+    lankaQrLabel: 'Pay with LankaQR',
+    accentColor: '#2563eb',
+    navTabs: createDefaultNavTabs(),
+  };
+}
 
 function daysAgoLocalIso(daysAgo: number, hour = 11, minute = 15): string {
   const now = new Date();
@@ -38,11 +77,38 @@ function receiptTag(daysAgo: number, seq: number): string {
 export function createDefaultSeedInvoice(): InvoiceDraft {
   return {
     id: 'inv-main-1',
-    label: 'Invoice #1',
+    label: 'Invoice -1',
     items: [],
     paymentMethod: 'cash',
     cashTenderedInput: '',
     createdAt: new Date().toISOString(),
+  };
+}
+
+export function createBlankFormattedStoreState(existing?: Partial<StoreState>): StoreState {
+  const defaultInv = createDefaultSeedInvoice();
+  return {
+    schemaVersion: STORE_SCHEMA_VERSION,
+    storeName: existing?.storeName || 'Tharushi Pet Mart POS',
+    storeAddress: existing?.storeAddress || 'Tharushi Pet Mart',
+    storePhone: existing?.storePhone || '',
+    taxRate: 0,
+    activeCashierName: existing?.activeCashierName || CASHIER_NAME,
+    categories:
+      Array.isArray(existing?.categories) && existing.categories.length > 0
+        ? existing.categories
+        : [...PET_CATEGORIES],
+    petTypes:
+      Array.isArray(existing?.petTypes) && existing.petTypes.length > 0
+        ? existing.petTypes
+        : [...DEFAULT_PET_TYPES],
+    layoutConfig: existing?.layoutConfig ?? createDefaultLayoutConfig(),
+    systemLogs: Array.isArray(existing?.systemLogs) ? existing.systemLogs : [],
+    products: [],
+    sales: [],
+    stockAdjustments: [],
+    invoices: [defaultInv],
+    activeInvoiceId: defaultInv.id,
   };
 }
 
@@ -370,10 +436,15 @@ export function createInitialStoreState(): StoreState {
 
   return {
     schemaVersion: STORE_SCHEMA_VERSION,
-    storeName: 'tpmart POS',
+    storeName: 'Tharushi Pet Mart POS',
     storeAddress: 'Tharushi Pet Mart',
     storePhone: '',
     taxRate: 0,
+    activeCashierName: CASHIER_NAME,
+    categories: [...PET_CATEGORIES],
+    petTypes: [...DEFAULT_PET_TYPES],
+    layoutConfig: createDefaultLayoutConfig(),
+    systemLogs: [],
     products,
     sales: [
       {

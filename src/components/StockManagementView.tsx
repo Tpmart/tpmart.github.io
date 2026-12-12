@@ -2,10 +2,8 @@ import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Check,
-  Minus,
   PackageCheck,
   PackageX,
-  Plus,
   Search,
   SlidersHorizontal,
   X,
@@ -24,6 +22,8 @@ interface StockManagementViewProps {
   }) => void;
 }
 
+type StockAdjustMode = 'set' | 'add' | 'remove';
+
 export function StockManagementView({
   products,
   stockAdjustments,
@@ -36,9 +36,9 @@ export function StockManagementView({
   const [savedMinId, setSavedMinId] = useState<string | null>(null);
 
   const [adjustingProduct, setAdjustingProduct] = useState<Product | null>(null);
-  const [adjustMode, setAdjustMode] = useState<'add' | 'remove'>('add');
-  const [adjustAmount, setAdjustAmount] = useState('5');
-  const [adjustReason, setAdjustReason] = useState('Restock');
+  const [adjustMode, setAdjustMode] = useState<StockAdjustMode>('set');
+  const [adjustAmount, setAdjustAmount] = useState('0');
+  const [adjustReason, setAdjustReason] = useState('Manual stock set');
 
   useEffect(() => {
     if (!adjustingProduct) return;
@@ -100,19 +100,63 @@ export function StockManagementView({
     }, 1400);
   };
 
-  const openAdjustModal = (product: Product, mode: 'add' | 'remove') => {
+  const openAdjustModal = (product: Product, mode: StockAdjustMode) => {
     setAdjustingProduct(product);
     setAdjustMode(mode);
-    setAdjustAmount(product.isCustomQuantity ? '1' : '5');
-    setAdjustReason(mode === 'add' ? 'Restock' : 'Removed');
+    if (mode === 'set') {
+      setAdjustAmount(String(roundQty(product.stock)));
+      setAdjustReason('Manual stock set');
+    } else if (mode === 'add') {
+      setAdjustAmount(product.isCustomQuantity ? '1' : '5');
+      setAdjustReason('Restock');
+    } else {
+      setAdjustAmount(product.isCustomQuantity ? '1' : '5');
+      setAdjustReason('Removed');
+    }
+  };
+
+  const switchAdjustMode = (mode: StockAdjustMode) => {
+    if (!adjustingProduct) return;
+    setAdjustMode(mode);
+    if (mode === 'set') {
+      setAdjustAmount(String(roundQty(adjustingProduct.stock)));
+      setAdjustReason('Manual stock set');
+    } else if (mode === 'add') {
+      setAdjustAmount(adjustingProduct.isCustomQuantity ? '1' : '5');
+      setAdjustReason('Restock');
+    } else {
+      setAdjustAmount(adjustingProduct.isCustomQuantity ? '1' : '5');
+      setAdjustReason('Removed');
+    }
   };
 
   const handleAdjustSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!adjustingProduct) return;
     const raw = Number.parseFloat(adjustAmount);
-    if (!Number.isFinite(raw) || raw <= 0) return;
+    if (!Number.isFinite(raw)) return;
 
+    if (adjustMode === 'set') {
+      if (raw < 0) return;
+      const targetStock = adjustingProduct.isCustomQuantity
+        ? roundQty(raw)
+        : Math.floor(raw);
+      const currentStock = roundQty(adjustingProduct.stock);
+      const delta = roundQty(targetStock - currentStock);
+      if (delta === 0) {
+        setAdjustingProduct(null);
+        return;
+      }
+      onAdjustStock({
+        productId: adjustingProduct.id,
+        delta,
+        reason: adjustReason.trim() || 'Manual stock set',
+      });
+      setAdjustingProduct(null);
+      return;
+    }
+
+    if (raw <= 0) return;
     const cleanAmt = adjustingProduct.isCustomQuantity
       ? roundQty(raw)
       : Math.floor(raw);
@@ -278,7 +322,7 @@ export function StockManagementView({
                 <th className="py-3 px-4 text-right">Stock</th>
                 <th className="py-3 px-4">Min Alert</th>
                 <th className="py-3 px-4">Status</th>
-                <th className="py-3 px-4 text-right">Adjust</th>
+                <th className="py-3 px-4 text-right">Stock Edit</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-sm">
@@ -293,7 +337,6 @@ export function StockManagementView({
                   const isOut = roundQty(p.stock) <= 0;
                   const isLow =
                     !isOut && roundQty(p.stock) <= roundQty(p.reorderLevel);
-                  const stepSize = p.isCustomQuantity ? 0.5 : 1;
                   const draftVal =
                     minDrafts[p.id] !== undefined
                       ? minDrafts[p.id]
@@ -357,48 +400,15 @@ export function StockManagementView({
                         )}
                       </td>
                       <td className="py-3 px-4 text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={p.stock <= 0}
-                            onClick={() =>
-                              onAdjustStock({
-                                productId: p.id,
-                                delta: -stepSize,
-                                reason: 'Quick remove',
-                              })
-                            }
-                            aria-label={`Decrease ${p.name}`}
-                            className="inline-flex items-center gap-0.5 rounded-lg border border-red-200 bg-red-50 px-2 py-1 text-xs font-mono font-bold text-red-700 hover:bg-red-600 hover:text-white disabled:opacity-40"
-                          >
-                            <Minus className="w-3 h-3" />
-                            {stepSize}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onAdjustStock({
-                                productId: p.id,
-                                delta: stepSize,
-                                reason: 'Quick add',
-                              })
-                            }
-                            aria-label={`Increase ${p.name}`}
-                            className="inline-flex items-center gap-0.5 rounded-lg bg-blue-600 px-2 py-1 text-xs font-mono font-extrabold text-white hover:bg-blue-700"
-                          >
-                            <Plus className="w-3 h-3" />
-                            {stepSize}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openAdjustModal(p, 'add')}
-                            aria-label={`Custom stock for ${p.name}`}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-black hover:border-blue-500"
-                          >
-                            <SlidersHorizontal className="w-3 h-3 text-slate-700" />
-                            Edit
-                          </button>
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => openAdjustModal(p, 'set')}
+                          aria-label={`Edit stock for ${p.name}`}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-blue-700 transition-colors"
+                        >
+                          <SlidersHorizontal className="w-3.5 h-3.5" />
+                          Edit
+                        </button>
                       </td>
                     </tr>
                   );
@@ -441,7 +451,7 @@ export function StockManagementView({
         </div>
       )}
 
-      {/* Modal */}
+      {/* Modal: Set Stock / + Add / - Remove */}
       {adjustingProduct && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
@@ -465,17 +475,25 @@ export function StockManagementView({
             </div>
             <form onSubmit={handleAdjustSubmit} className="p-5 space-y-4">
               <p className="text-xs font-mono text-slate-700 tabular-nums">
-                Stock: {roundQty(adjustingProduct.stock)} {adjustingProduct.unit} · Min:{' '}
+                Current Stock: {roundQty(adjustingProduct.stock)} {adjustingProduct.unit} · Min:{' '}
                 {adjustingProduct.reorderLevel}
               </p>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-3 gap-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    setAdjustMode('add');
-                    setAdjustReason('Restock');
-                  }}
+                  onClick={() => switchAdjustMode('set')}
+                  className={`rounded-xl py-2 text-xs font-extrabold transition-colors ${
+                    adjustMode === 'set'
+                      ? 'bg-blue-600 text-white'
+                      : 'border border-slate-300 bg-slate-50 text-black'
+                  }`}
+                >
+                  Set Stock
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchAdjustMode('add')}
                   className={`rounded-xl py-2 text-xs font-extrabold transition-colors ${
                     adjustMode === 'add'
                       ? 'bg-blue-600 text-white'
@@ -486,10 +504,7 @@ export function StockManagementView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setAdjustMode('remove');
-                    setAdjustReason('Removed');
-                  }}
+                  onClick={() => switchAdjustMode('remove')}
                   className={`rounded-xl py-2 text-xs font-extrabold transition-colors ${
                     adjustMode === 'remove'
                       ? 'bg-red-600 text-white'
@@ -505,12 +520,21 @@ export function StockManagementView({
                   htmlFor="stock-mgmt-amount"
                   className="block text-xs font-bold text-slate-800 mb-1"
                 >
-                  Qty ({adjustingProduct.unit})
+                  {adjustMode === 'set'
+                    ? `New Stock Value (${adjustingProduct.unit})`
+                    : `Qty (${adjustingProduct.unit})`}
                 </label>
                 <input
                   id="stock-mgmt-amount"
                   type="number"
-                  min={adjustingProduct.isCustomQuantity ? '0.01' : '1'}
+                  autoFocus
+                  min={
+                    adjustMode === 'set'
+                      ? '0'
+                      : adjustingProduct.isCustomQuantity
+                        ? '0.01'
+                        : '1'
+                  }
                   step={adjustingProduct.isCustomQuantity ? '0.01' : '1'}
                   required
                   value={adjustAmount}
@@ -547,12 +571,16 @@ export function StockManagementView({
                 <button
                   type="submit"
                   className={`rounded-xl px-4 py-2 text-sm font-extrabold ${
-                    adjustMode === 'add'
-                      ? 'bg-blue-600 text-white hover:bg-blue-700'
-                      : 'bg-red-600 text-white hover:bg-red-700'
+                    adjustMode === 'remove'
+                      ? 'bg-red-600 text-white hover:bg-red-700'
+                      : 'bg-blue-600 text-white hover:bg-blue-700'
                   }`}
                 >
-                  {adjustMode === 'add' ? 'Add' : 'Remove'}
+                  {adjustMode === 'set'
+                    ? 'Save Stock'
+                    : adjustMode === 'add'
+                      ? 'Add Stock'
+                      : 'Remove Stock'}
                 </button>
               </div>
             </form>

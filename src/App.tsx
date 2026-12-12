@@ -3,19 +3,30 @@ import {
   BarChart3,
   Boxes,
   FileText,
+  HeartPulse,
   History,
   Keyboard,
+  Lock,
+  LogOut,
   Monitor,
   Package,
   RefreshCw,
+  ShieldAlert,
   ShoppingCart,
+  Sliders,
   Smartphone,
+  Sparkles,
+  Tablet,
+  Tag,
   WifiOff,
   X,
 } from 'lucide-react';
 import type {
+  AppNavViewId,
+  AuthUser,
   CartItem,
   InvoiceDraft,
+  LayoutConfig,
   PaymentMethod,
   Product,
   Sale,
@@ -24,7 +35,8 @@ import type {
 } from './types/pos';
 import {
   CASHIER_NAME,
-  createInitialStoreState,
+  createBlankFormattedStoreState,
+  createDefaultLayoutConfig,
   STORE_LOGO_URL,
 } from './data/seed';
 import {
@@ -32,13 +44,19 @@ import {
   applyStockAdjustmentToState,
   calculateCartTotals,
   closeInvoiceTabSafely,
+  computeTodaySalesTotal,
   createEmptyInvoiceDraft,
   deleteProductFromState,
   deleteSaleFromState,
+  findNewlyLowStockProducts,
   findProductByBarcodeOrSku,
-  formatHeaderClock12h,
+  formatCurrency,
+  formatTaskbarClockTime,
+  formatTaskbarDate,
   generateReceiptNumber,
   getLowStockProducts,
+  getStoreCategories,
+  getStorePetTypes,
   reopenSaleAsInvoiceState,
   roundMoney,
   roundQty,
@@ -47,17 +65,25 @@ import {
 import {
   adjustStockOnServer,
   checkServerReachable,
+  clearAllSalesOnServer,
   CLIENT_INSTANCE_ID,
   deleteProductOnServer,
   deleteSaleOnServer,
+  dismissCustomerCompletedOnServer,
+  fetchAuthMe,
   fetchServerStore,
+  formatMasterDatabaseOnServer,
   isConnectionError,
+  logoutSession,
+  onUnauthorizedResponse,
   recordSaleOnServer,
   reopenSaleOnServer,
   restoreStoreOnServer,
+  saveMaintainConfigOnServer,
   SHARED_SESSION_ID,
   syncInvoicesOnServer,
   upsertProductOnServer,
+  verifyAdminPinOnServer,
 } from './utils/storeClient';
 import {
   clearDirtyInvoicesIfRevisionMatches,
@@ -68,6 +94,7 @@ import {
   saveDirtyInvoicesSnapshot,
   savePendingOps,
 } from './utils/offlineRecovery';
+import { exportMasterBackupFile } from './utils/excelBackup';
 import { downloadReceiptJpg } from './utils/receiptExport';
 import {
   playActionSound,
@@ -77,12 +104,14 @@ import {
   playSaleCompleteSound,
   playScanSound,
 } from './utils/soundFx';
+import { LoginScreen } from './components/LoginScreen';
 import { PosWorkspace } from './components/PosWorkspace';
 import { HistoryView } from './components/HistoryView';
 import { InvoicesView } from './components/InvoicesView';
 import { ManagerInventoryView } from './components/ManagerInventoryView';
 import { StockManagementView } from './components/StockManagementView';
 import { ManagerAnalyticsView } from './components/ManagerAnalyticsView';
+import { MaintainView } from './components/MaintainView';
 import { MobileScannerPage } from './components/MobileScannerPage';
 import { CustomerDisplayView } from './components/CustomerDisplayView';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -94,15 +123,68 @@ import {
   type ThemeMode,
 } from './utils/themeCookie';
 
-type ActiveView =
-  | 'pos'
-  | 'history'
-  | 'invoices'
-  | 'inventory'
-  | 'stock'
-  | 'analytics'
-  | 'scanner'
-  | 'customer';
+type AuthStatus = 'checking' | 'unauthenticated' | 'authenticated';
+
+const TABLET_MODE_STORAGE_KEY = 'tpmart_tablet_mode';
+const OFFLINE_CACHE_KEY = 'tpmart_offline_store_cache_v1';
+
+const NAV_ICON_MAP: Record<string, typeof ShoppingCart> = {
+  ShoppingCart,
+  History,
+  FileText,
+  Package,
+  Boxes,
+  BarChart3,
+  Smartphone,
+  Monitor,
+  Sliders,
+  Tag,
+  Sparkles,
+  HeartPulse,
+};
+
+function readTabletModePreference(): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return false;
+  return window.localStorage.getItem(TABLET_MODE_STORAGE_KEY) === '1';
+}
+
+function saveTabletModePreference(enabled: boolean): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(TABLET_MODE_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage error
+  }
+}
+
+function saveAuthenticatedStoreCache(state: StoreState): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+function loadAuthenticatedStoreCache(): StoreState | null {
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(OFFLINE_CACHE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as StoreState;
+  } catch {
+    return null;
+  }
+}
+
+function clearAuthenticatedStoreCache(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(OFFLINE_CACHE_KEY);
+  } catch {
+    // Ignore
+  }
+}
 
 function parseUrlParams(): {
   isScannerRoute: boolean;
@@ -139,7 +221,10 @@ export default function App() {
     });
   }, []);
 
-  const [activeView, setActiveView] = useState<ActiveView>(
+  const [authStatus, setAuthStatus] = useState<AuthStatus>('checking');
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+
+  const [activeView, setActiveView] = useState<AppNavViewId>(
     initialRoute.isScannerRoute
       ? 'scanner'
       : initialRoute.isCustomerRoute
@@ -147,29 +232,82 @@ export default function App() {
         : 'pos',
   );
 
-  // Loading splash screen: stays active until network & server reconnect
+  const [tabletMode, setTabletMode] = useState<boolean>(() =>
+    readTabletModePreference(),
+  );
+
+  const handleToggleTabletMode = useCallback(() => {
+    playActionSound();
+    setTabletMode((prev) => {
+      const next = !prev;
+      saveTabletModePreference(next);
+      return next;
+    });
+  }, []);
+
   const [loadingDone, setLoadingDone] = useState<boolean>(false);
   const [loadProgress, setLoadProgress] = useState<number>(15);
   const [loadingElement, setLoadingElement] = useState<string>('Store Logo & Branding');
-  const [bootOfflineWaiting, setBootOfflineWaiting] = useState<boolean>(false);
   const [cachedLogoUrl, setCachedLogoUrl] = useState<string>(STORE_LOGO_URL);
-  const [logoImgError, setLogoImgError] = useState<boolean>(false);
 
-  // Live online enforcement lock when connection drops during active session
   const [connectionLost, setConnectionLost] = useState<boolean>(false);
   const [isSyncingRecovery, setIsSyncingRecovery] = useState<boolean>(false);
   const [pendingRecoveryCount, setPendingRecoveryCount] = useState<number>(() =>
     getPendingRecoveryCount(),
   );
 
+  // Neutral initial state until authenticated store fetch completes
   const [storeState, setStoreState] = useState<StoreState>(() =>
-    createInitialStoreState(),
+    createBlankFormattedStoreState(),
   );
   const [completedSaleSummary, setCompletedSaleSummary] = useState<Sale | null>(
     null,
   );
   const [clockNow, setClockNow] = useState<Date>(() => new Date());
   const [showShortcutsModal, setShowShortcutsModal] = useState<boolean>(false);
+  const [lowStockToast, setLowStockToast] = useState<string | null>(null);
+  const lowStockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [restoreProgress, setRestoreProgress] = useState<{
+    percent: number;
+    label: string;
+  } | null>(null);
+
+  const [adminPinAction, setAdminPinAction] = useState<'format' | 'clear-sales' | null>(
+    null,
+  );
+  const [adminPinInput, setAdminPinInput] = useState('');
+  const [adminPinError, setAdminPinError] = useState<string | null>(null);
+  const [adminPinBusy, setAdminPinBusy] = useState(false);
+
+  const [externalScanFeedback, setExternalScanFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [pendingMobileCustomScan, setPendingMobileCustomScan] = useState<{
+    product: Product;
+    token: number;
+  } | null>(null);
+
+  const seenScanIdsRef = useRef<Set<string>>(new Set());
+  const storeStateRef = useRef<StoreState>(storeState);
+  const invoiceSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inFlightInvoiceSyncCountRef = useRef<number>(0);
+  const dirtyRevisionRef = useRef<number>(0);
+  const connectionLostRef = useRef<boolean>(false);
+  const syncingRecoveryRef = useRef<boolean>(false);
+  const completedSaleSummaryRef = useRef<Sale | null>(null);
+
+  useEffect(() => {
+    storeStateRef.current = storeState;
+    if (authStatus === 'authenticated' && loadingDone) {
+      saveAuthenticatedStoreCache(storeState);
+    }
+  }, [storeState, authStatus, loadingDone]);
+
+  useEffect(() => {
+    completedSaleSummaryRef.current = completedSaleSummary;
+  }, [completedSaleSummary]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -178,8 +316,274 @@ export default function App() {
     return () => clearInterval(timer);
   }, []);
 
+  const wipeProtectedStateToLogin = useCallback(() => {
+    if (invoiceSyncTimerRef.current) {
+      clearTimeout(invoiceSyncTimerRef.current);
+      invoiceSyncTimerRef.current = null;
+    }
+    if (lowStockTimerRef.current) {
+      clearTimeout(lowStockTimerRef.current);
+      lowStockTimerRef.current = null;
+    }
+    clearAuthenticatedStoreCache();
+    setAuthStatus('unauthenticated');
+    setCurrentUser(null);
+    setLoadingDone(false);
+    setCompletedSaleSummary(null);
+    setLowStockToast(null);
+    setShowShortcutsModal(false);
+    setAdminPinAction(null);
+    setRestoreProgress(null);
+    setStoreState(createBlankFormattedStoreState());
+  }, []);
+
+  // Strict authentication-first session check on mount
   useEffect(() => {
-    if (!loadingDone) return;
+    let cancelled = false;
+    const unsub = onUnauthorizedResponse(() => {
+      if (!cancelled) {
+        wipeProtectedStateToLogin();
+      }
+    });
+
+    const verifySession = async () => {
+      try {
+        const res = await fetchAuthMe(4500);
+        if (cancelled) return;
+        if (res.authenticated && res.user) {
+          setCurrentUser(res.user);
+          setAuthStatus('authenticated');
+        } else {
+          wipeProtectedStateToLogin();
+        }
+      } catch {
+        if (!cancelled) {
+          wipeProtectedStateToLogin();
+        }
+      }
+    };
+
+    void verifySession();
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [wipeProtectedStateToLogin]);
+
+  const handleLoginSuccess = useCallback((user: AuthUser) => {
+    setCurrentUser(user);
+    setLoadingDone(false);
+    setLoadProgress(20);
+    setLoadingElement('Syncing POS Session...');
+    setAuthStatus('authenticated');
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    playActionSound();
+    await logoutSession();
+    wipeProtectedStateToLogin();
+  }, [wipeProtectedStateToLogin]);
+
+  const refreshPendingCount = useCallback(() => {
+    setPendingRecoveryCount(getPendingRecoveryCount());
+  }, []);
+
+  const markConnectionLost = useCallback(() => {
+    connectionLostRef.current = true;
+    setConnectionLost(true);
+    refreshPendingCount();
+  }, [refreshPendingCount]);
+
+  const triggerLowStockNotification = useCallback(
+    (prevProducts: Product[], nextProducts: Product[]) => {
+      const alerted = findNewlyLowStockProducts(prevProducts, nextProducts);
+      if (alerted.length === 0) return;
+
+      const summary =
+        alerted.length === 1
+          ? `Low stock alert: ${alerted[0].name} (${roundQty(alerted[0].stock)} ${alerted[0].unit} left)`
+          : `Low stock alert: ${alerted[0].name} + ${alerted.length - 1} more item(s)`;
+
+      setLowStockToast(summary);
+      if (lowStockTimerRef.current) {
+        clearTimeout(lowStockTimerRef.current);
+      }
+      lowStockTimerRef.current = setTimeout(() => {
+        setLowStockToast(null);
+      }, 5500);
+    },
+    [],
+  );
+
+  // Fetch protected store data ONLY AFTER authentication is verified
+  useEffect(() => {
+    if (authStatus !== 'authenticated') return;
+    let cancelled = false;
+
+    const loadAuthenticatedStore = async () => {
+      if (!initialRoute.autostart) {
+        setLoadingElement('Store Logo & Branding');
+        setLoadProgress(25);
+        await fetch(STORE_LOGO_URL)
+          .then((r) => (r.ok ? r.blob() : null))
+          .then((blob) => {
+            if (!blob || cancelled) return;
+            const reader = new FileReader();
+            reader.onloadend = () => {
+              if (!cancelled && typeof reader.result === 'string') {
+                setCachedLogoUrl(reader.result);
+              }
+            };
+            reader.readAsDataURL(blob);
+          })
+          .catch(() => undefined);
+      }
+
+      if (cancelled) return;
+
+      const online =
+        typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+      const reachable = online ? await checkServerReachable(3000) : false;
+
+      if (online && reachable) {
+        if (getPendingRecoveryCount() > 0) {
+          setLoadingElement('Syncing offline invoices...');
+          setLoadProgress(62);
+          await flushPendingRecoveryToServer();
+          refreshPendingCount();
+        }
+        try {
+          setLoadingElement('POS Database & Catalog');
+          setLoadProgress(88);
+          const fresh = await fetchServerStore(4500);
+          if (cancelled) return;
+          connectionLostRef.current = false;
+          setConnectionLost(false);
+          setStoreState(fresh);
+          saveAuthenticatedStoreCache(fresh);
+          setLoadProgress(100);
+          setLoadingDone(true);
+          return;
+        } catch (err) {
+          if (cancelled) return;
+          if (!isConnectionError(err)) {
+            return;
+          }
+        }
+      }
+
+      // If authenticated and server temporarily unreachable, allow offline POS using authenticated cache
+      const cached = loadAuthenticatedStoreCache();
+      if (cached && !cancelled) {
+        markConnectionLost();
+        setStoreState(cached);
+        setLoadProgress(100);
+        setLoadingDone(true);
+      } else if (!cancelled) {
+        // Retry once cleanly
+        setTimeout(() => {
+          if (!cancelled) {
+            void loadAuthenticatedStore();
+          }
+        }, 1200);
+      }
+    };
+
+    void loadAuthenticatedStore();
+    return () => {
+      cancelled = true;
+    };
+  }, [authStatus, initialRoute.autostart, markConnectionLost, refreshPendingCount]);
+
+  const attemptReconnectAndFlush = useCallback(async () => {
+    if (authStatus !== 'authenticated') return;
+    if (syncingRecoveryRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      markConnectionLost();
+      return;
+    }
+
+    const reachable = await checkServerReachable(3000);
+    if (!reachable) {
+      markConnectionLost();
+      return;
+    }
+
+    syncingRecoveryRef.current = true;
+    setIsSyncingRecovery(true);
+    try {
+      const { flushed, latestState, resolvedSales } =
+        await flushPendingRecoveryToServer();
+      refreshPendingCount();
+      if (!flushed) {
+        markConnectionLost();
+        return;
+      }
+
+      const fresh = latestState ?? (await fetchServerStore(4500));
+      setStoreState(fresh);
+      saveAuthenticatedStoreCache(fresh);
+
+      const currSummary = completedSaleSummaryRef.current;
+      if (currSummary && resolvedSales.length > 0) {
+        const updatedSale = resolvedSales.find((s) => s.id === currSummary.id);
+        if (updatedSale) {
+          setCompletedSaleSummary(updatedSale);
+        }
+      }
+
+      connectionLostRef.current = false;
+      setConnectionLost(false);
+    } catch (err) {
+      if (isConnectionError(err)) {
+        markConnectionLost();
+      }
+    } finally {
+      syncingRecoveryRef.current = false;
+      setIsSyncingRecovery(false);
+    }
+  }, [authStatus, markConnectionLost, refreshPendingCount]);
+
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || !loadingDone) return;
+
+    const handleOffline = () => {
+      markConnectionLost();
+    };
+    const handleOnline = () => {
+      void attemptReconnectAndFlush();
+    };
+
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      markConnectionLost();
+    }
+
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [authStatus, loadingDone, markConnectionLost, attemptReconnectAndFlush]);
+
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || !loadingDone) return;
+    if (!connectionLost && pendingRecoveryCount === 0) return;
+    const timer = setInterval(() => {
+      void attemptReconnectAndFlush();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [
+    authStatus,
+    loadingDone,
+    connectionLost,
+    pendingRecoveryCount,
+    attemptReconnectAndFlush,
+  ]);
+
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || !loadingDone) return;
     const onGlobalKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isTextField =
@@ -210,7 +614,7 @@ export default function App() {
       }
 
       if (e.altKey && !e.ctrlKey && !e.metaKey) {
-        const viewByDigit: Record<string, ActiveView> = {
+        const viewByDigit: Record<string, AppNavViewId> = {
           '1': 'pos',
           '2': 'history',
           '3': 'invoices',
@@ -219,6 +623,7 @@ export default function App() {
           '6': 'analytics',
           '7': 'scanner',
           '8': 'customer',
+          '9': 'maintain',
         };
         const matchedView = viewByDigit[e.key];
         if (matchedView) {
@@ -234,7 +639,12 @@ export default function App() {
         }
       }
 
-      if (e.key === 'F2' && activeView !== 'pos' && activeView !== 'scanner' && activeView !== 'customer') {
+      if (
+        e.key === 'F2' &&
+        activeView !== 'pos' &&
+        activeView !== 'scanner' &&
+        activeView !== 'customer'
+      ) {
         e.preventDefault();
         playActionSound();
         setActiveView('pos');
@@ -242,229 +652,14 @@ export default function App() {
     };
     window.addEventListener('keydown', onGlobalKeyDown);
     return () => window.removeEventListener('keydown', onGlobalKeyDown);
-  }, [loadingDone, showShortcutsModal, activeView, handleToggleTheme]);
-
-  const [externalScanFeedback, setExternalScanFeedback] = useState<{
-    type: 'success' | 'error';
-    message: string;
-  } | null>(null);
-  const [pendingMobileCustomScan, setPendingMobileCustomScan] = useState<{
-    product: Product;
-    token: number;
-  } | null>(null);
-
-  const seenScanIdsRef = useRef<Set<string>>(new Set());
-  const storeStateRef = useRef<StoreState>(storeState);
-  const invoiceSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const inFlightInvoiceSyncCountRef = useRef<number>(0);
-  const dirtyRevisionRef = useRef<number>(0);
-  const connectionLostRef = useRef<boolean>(false);
-  const syncingRecoveryRef = useRef<boolean>(false);
-  const completedSaleSummaryRef = useRef<Sale | null>(null);
-
-  useEffect(() => {
-    storeStateRef.current = storeState;
-  }, [storeState]);
-
-  useEffect(() => {
-    completedSaleSummaryRef.current = completedSaleSummary;
-  }, [completedSaleSummary]);
-
-  const refreshPendingCount = useCallback(() => {
-    setPendingRecoveryCount(getPendingRecoveryCount());
-  }, []);
-
-  const markConnectionLost = useCallback(() => {
-    connectionLostRef.current = true;
-    setConnectionLost(true);
-    refreshPendingCount();
-  }, [refreshPendingCount]);
-
-  // Progressive real initialization sequence: stays on Loading Screen until network + server respond
-  useEffect(() => {
-    let cancelled = false;
-
-    const waitForOnlineOrDelay = (ms: number) =>
-      new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          window.removeEventListener('online', onOnline);
-          resolve();
-        }, ms);
-        const onOnline = () => {
-          clearTimeout(timer);
-          window.removeEventListener('online', onOnline);
-          resolve();
-        };
-        window.addEventListener('online', onOnline);
-      });
-
-    const runBootSequence = async () => {
-      if (!initialRoute.autostart) {
-        setLoadingElement('Store Logo & Branding');
-        setLoadProgress(18);
-        await Promise.race([
-          fetch(STORE_LOGO_URL)
-            .then((r) => (r.ok ? r.blob() : null))
-            .then((blob) => {
-              if (!blob || cancelled) return;
-              const reader = new FileReader();
-              reader.onloadend = () => {
-                if (!cancelled && typeof reader.result === 'string') {
-                  setCachedLogoUrl(reader.result);
-                }
-              };
-              reader.readAsDataURL(blob);
-            })
-            .catch(() => undefined),
-          waitForOnlineOrDelay(300),
-        ]);
-        if (cancelled) return;
-      }
-
-      while (!cancelled) {
-        const online =
-          typeof navigator === 'undefined' ? true : navigator.onLine !== false;
-        const reachable = online ? await checkServerReachable(3000) : false;
-
-        if (!online || !reachable) {
-          setBootOfflineWaiting(true);
-          setLoadingElement('Waiting for network...');
-          setLoadProgress(42);
-          await waitForOnlineOrDelay(1800);
-          continue;
-        }
-
-        setBootOfflineWaiting(false);
-
-        if (getPendingRecoveryCount() > 0) {
-          setLoadingElement('Syncing saved invoices...');
-          setLoadProgress(68);
-          const recovery = await flushPendingRecoveryToServer();
-          refreshPendingCount();
-          if (!recovery.flushed) {
-            setBootOfflineWaiting(true);
-            setLoadingElement('Waiting for network...');
-            setLoadProgress(42);
-            await waitForOnlineOrDelay(1800);
-            continue;
-          }
-        }
-
-        try {
-          setLoadingElement('POS Database & Catalog');
-          setLoadProgress(84);
-          const fresh = await fetchServerStore(4500);
-          if (cancelled) return;
-          setStoreState(fresh);
-          setLoadingElement('Shared POS Session');
-          setLoadProgress(100);
-          if (!initialRoute.autostart) {
-            await waitForOnlineOrDelay(160);
-          }
-          if (!cancelled) {
-            setLoadingDone(true);
-          }
-          return;
-        } catch {
-          if (cancelled) return;
-          setBootOfflineWaiting(true);
-          setLoadingElement('Waiting for network...');
-          setLoadProgress(42);
-          await waitForOnlineOrDelay(1800);
-        }
-      }
-    };
-
-    void runBootSequence();
-    return () => {
-      cancelled = true;
-    };
-  }, [initialRoute.autostart, refreshPendingCount]);
-
-  const attemptReconnectAndFlush = useCallback(async () => {
-    if (syncingRecoveryRef.current) return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      markConnectionLost();
-      return;
-    }
-
-    const reachable = await checkServerReachable(3000);
-    if (!reachable) {
-      markConnectionLost();
-      return;
-    }
-
-    syncingRecoveryRef.current = true;
-    setIsSyncingRecovery(true);
-    try {
-      const { flushed, latestState, resolvedSales } =
-        await flushPendingRecoveryToServer();
-      refreshPendingCount();
-      if (!flushed) {
-        markConnectionLost();
-        return;
-      }
-
-      const fresh = latestState ?? (await fetchServerStore(4500));
-      setStoreState(fresh);
-
-      const currSummary = completedSaleSummaryRef.current;
-      if (currSummary && resolvedSales.length > 0) {
-        const updatedSale = resolvedSales.find((s) => s.id === currSummary.id);
-        if (updatedSale) {
-          setCompletedSaleSummary(updatedSale);
-        }
-      }
-
-      connectionLostRef.current = false;
-      setConnectionLost(false);
-    } catch (err) {
-      if (isConnectionError(err)) {
-        markConnectionLost();
-      }
-    } finally {
-      syncingRecoveryRef.current = false;
-      setIsSyncingRecovery(false);
-    }
-  }, [markConnectionLost, refreshPendingCount]);
-
-  // Monitor online/offline browser events and periodic reconnect probes while locked
-  useEffect(() => {
-    if (!loadingDone) return;
-
-    const handleOffline = () => {
-      markConnectionLost();
-    };
-    const handleOnline = () => {
-      void attemptReconnectAndFlush();
-    };
-
-    window.addEventListener('offline', handleOffline);
-    window.addEventListener('online', handleOnline);
-
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      markConnectionLost();
-    }
-
-    return () => {
-      window.removeEventListener('offline', handleOffline);
-      window.removeEventListener('online', handleOnline);
-    };
-  }, [loadingDone, markConnectionLost, attemptReconnectAndFlush]);
-
-  useEffect(() => {
-    if (!loadingDone || !connectionLost) return;
-    const timer = setInterval(() => {
-      void attemptReconnectAndFlush();
-    }, 1800);
-    return () => clearInterval(timer);
-  }, [loadingDone, connectionLost, attemptReconnectAndFlush]);
+  }, [authStatus, loadingDone, showShortcutsModal, activeView, handleToggleTheme]);
 
   const postLiveBroadcast = useCallback(
     (
       payload:
         | { type: 'store:state'; state: StoreState }
-        | { type: 'sale:completed'; sale: Sale },
+        | { type: 'sale:completed'; sale: Sale }
+        | { type: 'sale:dismissed' },
     ) => {
       if (typeof BroadcastChannel === 'undefined') return;
       try {
@@ -531,7 +726,6 @@ export default function App() {
 
   const handleIncomingMobileScan = useCallback(
     (scanId: string, rawCode: string) => {
-      if (connectionLostRef.current) return;
       if (seenScanIdsRef.current.has(scanId)) return;
       seenScanIdsRef.current.add(scanId);
 
@@ -640,9 +834,16 @@ export default function App() {
     [markConnectionLost, refreshPendingCount],
   );
 
-  // Connect single shared live POS WebSocket across all tabs/browsers/devices
+  // Shared live POS WebSocket (authenticated users only)
   useEffect(() => {
-    if (!loadingDone || activeView === 'scanner' || activeView === 'customer') return;
+    if (
+      authStatus !== 'authenticated' ||
+      !loadingDone ||
+      activeView === 'scanner' ||
+      activeView === 'customer'
+    ) {
+      return;
+    }
 
     let disposed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -703,7 +904,7 @@ export default function App() {
               markConnectionLost();
             }
           });
-          reconnectTimer = setTimeout(connect, 1800);
+          reconnectTimer = setTimeout(connect, 2200);
         }
       };
 
@@ -720,6 +921,7 @@ export default function App() {
       ws?.close();
     };
   }, [
+    authStatus,
     loadingDone,
     activeView,
     handleIncomingMobileScan,
@@ -729,7 +931,6 @@ export default function App() {
 
   const handleSelectInvoice = useCallback(
     (id: string) => {
-      if (connectionLostRef.current) return;
       setStoreState((prev) => {
         queueInvoiceSync(prev.invoices, id);
         return { ...prev, activeInvoiceId: id };
@@ -739,7 +940,6 @@ export default function App() {
   );
 
   const handleCreateInvoice = useCallback(() => {
-    if (connectionLostRef.current) return;
     setStoreState((prev) => {
       const nextInv = createEmptyInvoiceDraft(prev.invoices);
       const nextInvoices = [...prev.invoices, nextInv];
@@ -755,7 +955,6 @@ export default function App() {
 
   const handleCloseInvoice = useCallback(
     (closingId: string) => {
-      if (connectionLostRef.current) return;
       setStoreState((prev) => {
         const result = closeInvoiceTabSafely(
           prev.invoices,
@@ -775,7 +974,6 @@ export default function App() {
 
   const handleUpdateInvoice = useCallback(
     (id: string, updater: (draft: InvoiceDraft) => InvoiceDraft) => {
-      if (connectionLostRef.current) return;
       setStoreState((prev) => {
         const nextInvoices = prev.invoices.map((inv) =>
           inv.id === id ? updater(inv) : inv,
@@ -794,8 +992,9 @@ export default function App() {
       paymentMethod: PaymentMethod;
       amountTendered: number;
     }) => {
-      if (connectionLostRef.current) return;
       const curr = storeStateRef.current;
+      const cashierName =
+        currentUser?.username || curr.activeCashierName || CASHIER_NAME;
       const now = new Date().toISOString();
       const totals = calculateCartTotals(input.items);
 
@@ -803,7 +1002,7 @@ export default function App() {
         id: `sale-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         receiptNumber: generateReceiptNumber(curr.sales, now),
         createdAt: now,
-        cashierName: CASHIER_NAME,
+        cashierName,
         items: input.items.map((item) => ({
           productId: item.productId,
           barcode: item.barcode,
@@ -814,6 +1013,7 @@ export default function App() {
           lineTotal: roundMoney(item.unitPrice * item.quantity),
           isCustomQuantity: item.isCustomQuantity,
           customUnitKg: item.customUnitKg,
+          isUnregistered: item.isUnregistered,
         })),
         subtotal: totals.subtotal,
         taxRate: 0,
@@ -832,6 +1032,10 @@ export default function App() {
         invoiceSyncTimerRef.current = null;
       }
       removeClosedInvoiceFromDirtySnapshot(input.invoiceId);
+
+      const prevProducts = curr.products;
+      const nextPreviewState = applySaleRecordToState(curr, newSale);
+      triggerLowStockNotification(prevProducts, nextPreviewState.products);
 
       setStoreState((prev) => {
         const withSale = applySaleRecordToState(prev, newSale);
@@ -868,20 +1072,33 @@ export default function App() {
         });
 
       playSaleCompleteSound();
+      const receiptName =
+        curr.layoutConfig?.receiptShopName || curr.storeName || 'Tharushi Pet Mart';
       void downloadReceiptJpg(newSale, {
-        storeName: curr.storeName,
+        storeName: receiptName,
         storeAddress: curr.storeAddress,
         storePhone: curr.storePhone,
       });
 
       setCompletedSaleSummary(newSale);
     },
-    [markConnectionLost, postLiveBroadcast, refreshPendingCount],
+    [
+      currentUser?.username,
+      markConnectionLost,
+      postLiveBroadcast,
+      refreshPendingCount,
+      triggerLowStockNotification,
+    ],
   );
+
+  const handleDismissCompletedSale = useCallback(() => {
+    setCompletedSaleSummary(null);
+    postLiveBroadcast({ type: 'sale:dismissed' });
+    void dismissCustomerCompletedOnServer();
+  }, [postLiveBroadcast]);
 
   const handleReopenSale = useCallback(
     (saleId: string) => {
-      if (connectionLostRef.current) return;
       playActionSound();
       setCompletedSaleSummary(null);
       setStoreState((prev) => reopenSaleAsInvoiceState(prev, saleId).state);
@@ -908,7 +1125,6 @@ export default function App() {
 
   const handleDeleteSale = useCallback(
     (saleId: string) => {
-      if (connectionLostRef.current) return;
       playRemoveSound();
       setStoreState((prev) => deleteSaleFromState(prev, saleId, true));
       void deleteSaleOnServer(saleId)
@@ -933,7 +1149,6 @@ export default function App() {
 
   const handleSaveProduct = useCallback(
     (product: Product) => {
-      if (connectionLostRef.current) return;
       playAddSound();
       setStoreState((prev) => upsertProductInState(prev, product));
       void upsertProductOnServer(product)
@@ -958,7 +1173,6 @@ export default function App() {
 
   const handleDeleteProduct = useCallback(
     (productId: string) => {
-      if (connectionLostRef.current) return;
       playRemoveSound();
       setStoreState((prev) => deleteProductFromState(prev, productId));
       void deleteProductOnServer(productId)
@@ -983,7 +1197,6 @@ export default function App() {
 
   const handleAdjustStock = useCallback(
     (input: { productId: string; delta: number; reason: string }) => {
-      if (connectionLostRef.current) return;
       const target = storeStateRef.current.products.find(
         (p) => p.id === input.productId,
       );
@@ -1002,6 +1215,14 @@ export default function App() {
       };
       if (input.delta >= 0) playAddSound();
       else playRemoveSound();
+
+      const prevProducts = storeStateRef.current.products;
+      const nextPreviewState = applyStockAdjustmentToState(
+        storeStateRef.current,
+        adjustment,
+      );
+      triggerLowStockNotification(prevProducts, nextPreviewState.products);
+
       setStoreState((prev) => applyStockAdjustmentToState(prev, adjustment));
       void adjustStockOnServer(adjustment)
         .then((next) => {
@@ -1020,36 +1241,137 @@ export default function App() {
           }
         });
     },
-    [markConnectionLost, refreshPendingCount],
+    [markConnectionLost, refreshPendingCount, triggerLowStockNotification],
   );
 
-  const handleRestoreStore = useCallback(
-    async (restored: StoreState, restoredTheme?: ThemeMode): Promise<void> => {
-      if (connectionLostRef.current) {
-        throw new Error('Offline: reconnect before restoring backup');
-      }
-      if (invoiceSyncTimerRef.current) {
-        clearTimeout(invoiceSyncTimerRef.current);
-        invoiceSyncTimerRef.current = null;
-      }
-      const saved = await restoreStoreOnServer(restored);
-      if (restoredTheme === 'dark' || restoredTheme === 'light') {
-        saveThemeToCookie(restoredTheme);
-        applyThemeToDocument(restoredTheme);
-        setTheme(restoredTheme);
-      }
-      savePendingOps([]);
-      saveDirtyInvoicesSnapshot(null);
-      refreshPendingCount();
-      setCompletedSaleSummary(null);
+  const handleSaveMaintain = useCallback(
+    async (payload: {
+      storeName?: string;
+      storeAddress?: string;
+      storePhone?: string;
+      categories?: string[];
+      petTypes?: string[];
+      categoryRenames?: Record<string, string>;
+      layoutConfig?: LayoutConfig;
+      logNote?: string;
+    }) => {
+      const saved = await saveMaintainConfigOnServer(payload);
       setStoreState(saved);
       postLiveBroadcast({ type: 'store:state', state: saved });
-      playSaleCompleteSound();
+      playAddSound();
+    },
+    [postLiveBroadcast],
+  );
+
+  const handleRestoreProgress = useCallback((percent: number, label: string) => {
+    setRestoreProgress({ percent, label });
+  }, []);
+
+  const handleRestoreStore = useCallback(
+    async (
+      restored: StoreState,
+      restoredTheme?: ThemeMode,
+      onProgress?: (percent: number, label: string) => void,
+    ): Promise<void> => {
+      setRestoreProgress({ percent: 60, label: 'Uploading restored database to server...' });
+      onProgress?.(60, 'Uploading restored database to server...');
+      try {
+        if (invoiceSyncTimerRef.current) {
+          clearTimeout(invoiceSyncTimerRef.current);
+          invoiceSyncTimerRef.current = null;
+        }
+        const saved = await restoreStoreOnServer(restored);
+        setRestoreProgress({ percent: 90, label: 'Applying settings & syncing terminals...' });
+        onProgress?.(90, 'Applying settings & syncing terminals...');
+        if (restoredTheme === 'dark' || restoredTheme === 'light') {
+          saveThemeToCookie(restoredTheme);
+          applyThemeToDocument(restoredTheme);
+          setTheme(restoredTheme);
+        }
+        savePendingOps([]);
+        saveDirtyInvoicesSnapshot(null);
+        refreshPendingCount();
+        setCompletedSaleSummary(null);
+        setStoreState(saved);
+        postLiveBroadcast({ type: 'store:state', state: saved });
+        playSaleCompleteSound();
+        setRestoreProgress({ percent: 100, label: 'Restore complete!' });
+        await new Promise((r) => setTimeout(r, 400));
+      } finally {
+        setRestoreProgress(null);
+      }
     },
     [postLiveBroadcast, refreshPendingCount],
   );
 
-  // Loading Splash Screen with Percentage, Element Name & Offline Blocking
+  const openAdminPinDialog = useCallback((action: 'format' | 'clear-sales') => {
+    setAdminPinAction(action);
+    setAdminPinInput('');
+    setAdminPinError(null);
+  }, []);
+
+  const handleAdminPinSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminPinAction) return;
+    const pin = adminPinInput.trim();
+    if (!pin) {
+      setAdminPinError('Enter admin password');
+      return;
+    }
+
+    setAdminPinBusy(true);
+    setAdminPinError(null);
+    try {
+      await verifyAdminPinOnServer(pin);
+      await exportMasterBackupFile(storeStateRef.current, theme);
+      const nextState =
+        adminPinAction === 'format'
+          ? await formatMasterDatabaseOnServer(pin)
+          : await clearAllSalesOnServer(pin);
+
+      savePendingOps([]);
+      saveDirtyInvoicesSnapshot(null);
+      refreshPendingCount();
+      setCompletedSaleSummary(null);
+      setStoreState(nextState);
+      postLiveBroadcast({ type: 'store:state', state: nextState });
+      playSaleCompleteSound();
+      setAdminPinAction(null);
+      setAdminPinInput('');
+    } catch (err) {
+      playErrorSound();
+      setAdminPinError(
+        err instanceof Error && err.message ? err.message : 'Incorrect password',
+      );
+    } finally {
+      setAdminPinBusy(false);
+    }
+  };
+
+  // STRICT AUTH-FIRST GATE: 1. Neutral session check screen (zero protected UI)
+  if (authStatus === 'checking') {
+    return (
+      <main
+        className="min-h-screen bg-[#f4f7fb] dark:bg-[#07090d] text-black flex items-center justify-center p-6"
+        role="status"
+        aria-live="polite"
+      >
+        <div className="w-full max-w-xs rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#10141c] p-6 shadow-md text-center space-y-3">
+          <div className="h-8 w-8 rounded-full border-2 border-blue-600 border-t-transparent animate-spin mx-auto" />
+          <p className="text-xs font-bold text-slate-600">
+            Checking session...
+          </p>
+        </div>
+      </main>
+    );
+  }
+
+  // STRICT AUTH-FIRST GATE: 2. Login screen ONLY until authenticated
+  if (authStatus === 'unauthenticated' || !currentUser) {
+    return <LoginScreen onLoginSuccess={handleLoginSuccess} />;
+  }
+
+  // Authenticated loading splash while fetching store DB
   if (!loadingDone) {
     return (
       <div
@@ -1060,189 +1382,111 @@ export default function App() {
         <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-xl space-y-5 text-center">
           <img
             src={cachedLogoUrl}
-            alt="tpmart POS"
-            className={`w-24 h-24 rounded-full mx-auto object-cover border-2 bg-white ${
-              bootOfflineWaiting ? 'border-amber-500' : 'border-blue-600'
-            }`}
+            alt="Tharushi Pet Mart POS"
+            className="w-24 h-24 rounded-full mx-auto object-cover border-2 border-blue-600 bg-white"
           />
           <div>
             <h1 className="text-xl font-extrabold tracking-tight text-black">
-              tpmart POS
+              Tharushi Pet Mart POS
             </h1>
             <p className="mt-0.5 text-xs font-semibold text-slate-600">
-              THARUSHI PET MART
+              Signed in as {currentUser.username}
             </p>
           </div>
 
           <div className="space-y-2 text-left">
             <div className="flex items-center justify-between gap-2 text-xs">
-              <span
-                className={`font-semibold truncate flex items-center gap-1.5 ${
-                  bootOfflineWaiting ? 'text-amber-800' : 'text-slate-800'
-                }`}
-              >
-                {bootOfflineWaiting && (
-                  <WifiOff className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                )}
+              <span className="font-semibold truncate text-slate-800">
                 {loadingElement}
               </span>
-              <span
-                className={`font-mono font-extrabold tabular-nums shrink-0 ${
-                  bootOfflineWaiting ? 'text-amber-800' : 'text-black'
-                }`}
-              >
+              <span className="font-mono font-extrabold tabular-nums shrink-0 text-black">
                 {loadProgress}%
               </span>
             </div>
             <div className="h-2.5 w-full rounded-full bg-slate-200 border border-slate-300 overflow-hidden">
               <div
                 style={{ width: `${loadProgress}%` }}
-                className={`h-full transition-all duration-200 ${
-                  bootOfflineWaiting
-                    ? 'bg-amber-500 animate-pulse'
-                    : 'bg-blue-600'
-                }`}
+                className="h-full bg-blue-600 transition-all duration-200"
               />
             </div>
           </div>
-
-          {bootOfflineWaiting && (
-            <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900">
-              {pendingRecoveryCount > 0
-                ? `Network required · ${pendingRecoveryCount} saved`
-                : 'Network required'}
-            </div>
-          )}
         </div>
       </div>
     );
   }
 
-  const connectionLostOverlay = connectionLost ? (
-    <div
-      className="fixed inset-0 z-[100] bg-black/45 backdrop-blur-sm flex items-center justify-center p-6"
-      role="alertdialog"
-      aria-modal="true"
-      aria-labelledby="connection-lost-title"
-    >
-      <div className="w-full max-w-sm rounded-2xl border border-gray-300 bg-white p-6 shadow-2xl text-center space-y-4">
-        <div className="relative w-20 h-20 mx-auto">
-          {!logoImgError ? (
-            <img
-              src={cachedLogoUrl}
-              alt="tpmart POS"
-              onError={() => setLogoImgError(true)}
-              className="w-20 h-20 rounded-full object-cover bg-white border-2 border-amber-500"
-            />
-          ) : (
-            <div className="w-20 h-20 rounded-full bg-gray-100 border-2 border-amber-500 flex items-center justify-center text-amber-700">
-              <WifiOff className="w-8 h-8" />
-            </div>
-          )}
-          <span className="absolute -bottom-1 -right-1 h-8 w-8 rounded-full bg-white border border-amber-500 flex items-center justify-center text-amber-700 shadow">
-            {isSyncingRecovery ? (
-              <RefreshCw className="w-4 h-4 animate-spin text-blue-600" />
-            ) : (
-              <WifiOff className="w-4 h-4" />
-            )}
-          </span>
-        </div>
-
-        <div className="space-y-1">
-          <h2
-            id="connection-lost-title"
-            className="text-lg font-extrabold text-black"
-          >
-            {isSyncingRecovery ? 'Syncing...' : 'Connection Lost'}
-          </h2>
-          <p className="text-xs font-semibold text-amber-800">
-            {isSyncingRecovery ? 'Updating server' : 'Reconnecting...'}
-          </p>
-        </div>
-
-        {pendingRecoveryCount > 0 && (
-          <div className="rounded-xl border border-slate-200 bg-slate-100 px-3 py-2 text-xs font-bold text-black">
-            Saved locally: {pendingRecoveryCount}
-          </div>
-        )}
-      </div>
-    </div>
-  ) : null;
-
   if (activeView === 'scanner') {
     return (
-      <>
-        <MobileScannerPage
-          products={storeState.products}
-          theme={theme}
-          onToggleTheme={handleToggleTheme}
-          onSwitchToPos={() => {
-            if (typeof window !== 'undefined') {
-              const nextUrl = new URL(window.location.href);
-              nextUrl.searchParams.delete('mode');
-              window.history.replaceState({}, '', nextUrl.toString());
-            }
-            setActiveView('pos');
-          }}
-        />
-        {connectionLostOverlay}
-      </>
+      <MobileScannerPage
+        products={storeState.products}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+        onSwitchToPos={() => {
+          if (typeof window !== 'undefined') {
+            const nextUrl = new URL(window.location.href);
+            nextUrl.searchParams.delete('mode');
+            window.history.replaceState({}, '', nextUrl.toString());
+          }
+          setActiveView('pos');
+        }}
+      />
     );
   }
 
   if (activeView === 'customer') {
     return (
-      <>
-        <CustomerDisplayView
-          storeState={storeState}
-          onSyncStoreState={setStoreState}
-          theme={theme}
-          onToggleTheme={handleToggleTheme}
-          onSwitchToPos={() => {
-            if (typeof window !== 'undefined') {
-              const nextUrl = new URL(window.location.href);
-              nextUrl.searchParams.delete('mode');
-              window.history.replaceState({}, '', nextUrl.toString());
-            }
-            setActiveView('pos');
-          }}
-        />
-        {connectionLostOverlay}
-      </>
+      <CustomerDisplayView
+        storeState={storeState}
+        onSyncStoreState={setStoreState}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+        onSwitchToPos={() => {
+          if (typeof window !== 'undefined') {
+            const nextUrl = new URL(window.location.href);
+            nextUrl.searchParams.delete('mode');
+            window.history.replaceState({}, '', nextUrl.toString());
+          }
+          setActiveView('pos');
+        }}
+      />
     );
   }
 
+  const layoutConfig = storeState.layoutConfig ?? createDefaultLayoutConfig();
+  const brandTitle =
+    layoutConfig.posBrandName || storeState.storeName || 'Tharushi Pet Mart POS';
+  const receiptShopName =
+    layoutConfig.receiptShopName || storeState.storeName || 'Tharushi Pet Mart';
+  const todaySalesTotal = computeTodaySalesTotal(storeState.sales);
   const lowStockCount = getLowStockProducts(storeState.products).length;
+  const activeCashierName =
+    currentUser.username || storeState.activeCashierName || CASHIER_NAME;
+  const storeCategories = getStoreCategories(storeState);
+  const storePetTypes = getStorePetTypes(storeState);
 
-  const navButtons: Array<{
-    id: ActiveView;
-    label: string;
-    icon: typeof ShoppingCart;
-    badgeCount?: number;
-  }> = [
-    { id: 'pos', label: 'POS', icon: ShoppingCart },
-    { id: 'history', label: 'History', icon: History },
-    { id: 'invoices', label: 'Invoices', icon: FileText },
-    { id: 'inventory', label: 'Inventory', icon: Package },
-    { id: 'stock', label: 'Stock', icon: Boxes, badgeCount: lowStockCount },
-    { id: 'analytics', label: 'Analytics', icon: BarChart3 },
-    { id: 'scanner', label: 'Scanner', icon: Smartphone },
-    { id: 'customer', label: 'Customer', icon: Monitor },
-  ];
+  const visibleNavTabs = layoutConfig.navTabs.filter(
+    (tab) => tab.visible || tab.id === 'pos' || tab.id === 'maintain',
+  );
 
   return (
     <div className="min-h-screen flex flex-col bg-[#f4f7fb] text-black">
-      {/* Clean Light Header */}
-      <header className="sticky top-0 z-40 border-b border-slate-200 bg-white px-3 py-2 shadow-xs">
+      {/* Header */}
+      <header className="sticky top-0 z-40 border-b border-slate-200 bg-white px-3 py-1.5 shadow-xs">
         <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
             <img
               src={cachedLogoUrl}
-              alt="tpmart POS"
+              alt={brandTitle}
               className="w-8 h-8 rounded-full object-cover bg-white border border-slate-200 shrink-0"
             />
             <span className="text-sm font-extrabold tracking-tight text-black whitespace-nowrap">
-              tpmart POS
+              {brandTitle}
+            </span>
+            <span
+              data-testid="pos-today-sales-value"
+              className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 font-mono text-xs sm:text-sm font-extrabold text-blue-700 tabular-nums whitespace-nowrap"
+            >
+              {formatCurrency(todaySalesTotal)}
             </span>
           </div>
 
@@ -1250,8 +1494,8 @@ export default function App() {
             className="flex flex-wrap items-center gap-1.5"
             aria-label="Primary navigation"
           >
-            {navButtons.map((btn) => {
-              const Icon = btn.icon;
+            {visibleNavTabs.map((btn) => {
+              const Icon = NAV_ICON_MAP[btn.icon] ?? ShoppingCart;
               const isActive = activeView === btn.id;
               return (
                 <button
@@ -1263,9 +1507,14 @@ export default function App() {
                     playActionSound();
                     setActiveView(btn.id);
                   }}
+                  style={
+                    isActive
+                      ? { backgroundColor: btn.color || '#2563eb', color: '#ffffff' }
+                      : undefined
+                  }
                   className={`group relative inline-flex items-center justify-center rounded-xl px-2.5 h-8 text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
                     isActive
-                      ? 'bg-blue-600 text-white shadow-xs'
+                      ? 'shadow-xs'
                       : 'bg-slate-100 text-black border border-slate-200 hover:bg-slate-200'
                   }`}
                 >
@@ -1273,15 +1522,57 @@ export default function App() {
                   <span className="max-w-0 overflow-hidden opacity-0 group-hover:max-w-[100px] group-hover:opacity-100 group-hover:ml-1.5 group-focus-visible:max-w-[100px] group-focus-visible:opacity-100 group-focus-visible:ml-1.5 transition-all duration-150 whitespace-nowrap">
                     {btn.label}
                   </span>
-                  {btn.badgeCount !== undefined && btn.badgeCount > 0 && (
+                  {btn.id === 'stock' && lowStockCount > 0 && (
                     <span className="ml-1 inline-flex items-center justify-center rounded-sm bg-red-600 px-1 py-0.5 font-mono text-[10px] font-bold text-white tabular-nums leading-none">
-                      {btn.badgeCount}
+                      {lowStockCount}
                     </span>
                   )}
                 </button>
               );
             })}
+
+            {(connectionLost || pendingRecoveryCount > 0) && (
+              <button
+                type="button"
+                onClick={() => void attemptReconnectAndFlush()}
+                title="Offline mode active — click to sync queued items"
+                className="inline-flex items-center gap-1 rounded-xl border border-amber-300 bg-amber-50 px-2.5 h-8 text-xs font-bold text-amber-900 whitespace-nowrap shrink-0"
+              >
+                {isSyncingRecovery ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                ) : (
+                  <WifiOff className="w-3.5 h-3.5 text-amber-700" />
+                )}
+                <span>
+                  {isSyncingRecovery
+                    ? 'Syncing...'
+                    : pendingRecoveryCount > 0
+                      ? `Offline · ${pendingRecoveryCount}`
+                      : 'Offline'}
+                </span>
+              </button>
+            )}
+
             <ThemeSwitch theme={theme} onToggle={handleToggleTheme} />
+
+            <button
+              type="button"
+              onClick={handleToggleTabletMode}
+              aria-pressed={tabletMode}
+              aria-label="Tablet mode"
+              title="Tablet Mode (prevent auto keyboard focus & show quick cash)"
+              className={`group inline-flex items-center justify-center rounded-xl px-2.5 h-8 text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
+                tabletMode
+                  ? 'bg-blue-600 text-white shadow-xs'
+                  : 'border border-slate-200 bg-slate-100 text-black hover:bg-slate-200'
+              }`}
+            >
+              <Tablet className="w-4 h-4 shrink-0" />
+              <span className="max-w-0 overflow-hidden opacity-0 group-hover:max-w-[90px] group-hover:opacity-100 group-hover:ml-1.5 transition-all duration-150 whitespace-nowrap">
+                Tablet
+              </span>
+            </button>
+
             <button
               type="button"
               onClick={() => setShowShortcutsModal(true)}
@@ -1291,14 +1582,35 @@ export default function App() {
             >
               <Keyboard className="w-4 h-4" />
             </button>
+
             <PWAInstallButton compact />
-            <span
-              data-testid="pos-header-clock"
-              aria-label="Current time"
-              className="ml-0.5 inline-flex items-center justify-center rounded-xl border border-slate-200 bg-slate-100 px-3 h-8 font-mono text-sm sm:text-base font-extrabold text-black tabular-nums whitespace-nowrap shrink-0"
+
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              aria-label={`Log out (${activeCashierName})`}
+              title={`Sign out (${activeCashierName})`}
+              className="group inline-flex items-center justify-center rounded-xl border border-slate-200 bg-slate-100 px-2.5 h-8 text-xs font-bold text-black hover:border-red-300 hover:bg-red-50 hover:text-red-700 transition-colors shrink-0"
             >
-              {formatHeaderClock12h(clockNow)}
-            </span>
+              <LogOut className="w-4 h-4 shrink-0" />
+              <span className="max-w-0 overflow-hidden opacity-0 group-hover:max-w-[110px] group-hover:opacity-100 group-hover:ml-1.5 transition-all duration-150 whitespace-nowrap">
+                {activeCashierName}
+              </span>
+            </button>
+
+            {/* Windows Taskbar Style Two-Line Clock */}
+            <div
+              data-testid="pos-header-clock"
+              aria-label="Current time and date"
+              className="ml-0.5 inline-flex flex-col items-end justify-center rounded-xl border border-slate-200 bg-slate-100 px-2.5 py-0.5 leading-tight whitespace-nowrap shrink-0"
+            >
+              <span className="font-sans text-xs font-bold text-black tabular-nums">
+                {formatTaskbarClockTime(clockNow)}
+              </span>
+              <span className="font-sans text-[10px] font-semibold text-slate-600 tabular-nums">
+                {formatTaskbarDate(clockNow)}
+              </span>
+            </div>
           </nav>
         </div>
       </header>
@@ -1307,15 +1619,21 @@ export default function App() {
         {activeView === 'pos' && (
           <PosWorkspace
             products={storeState.products}
+            categories={storeCategories}
             invoices={storeState.invoices}
             activeInvoiceId={storeState.activeInvoiceId}
-            storeName={storeState.storeName}
+            activeCashierName={activeCashierName}
+            tabletMode={tabletMode}
+            layoutConfig={layoutConfig}
+            storeName={receiptShopName}
             storeAddress={storeState.storeAddress}
             storePhone={storeState.storePhone}
             completedSaleSummary={completedSaleSummary}
-            onDismissCompletedSale={() => setCompletedSaleSummary(null)}
+            onDismissCompletedSale={handleDismissCompletedSale}
             onReopenCompletedSale={handleReopenSale}
             externalFeedback={externalScanFeedback}
+            lowStockToast={lowStockToast}
+            onDismissLowStockToast={() => setLowStockToast(null)}
             externalCustomScan={pendingMobileCustomScan}
             onDismissExternalFeedback={() => setExternalScanFeedback(null)}
             onConsumeExternalCustomScan={() => setPendingMobileCustomScan(null)}
@@ -1330,7 +1648,7 @@ export default function App() {
         {activeView === 'history' && (
           <HistoryView
             sales={storeState.sales}
-            storeName={storeState.storeName}
+            storeName={receiptShopName}
             storeAddress={storeState.storeAddress}
             storePhone={storeState.storePhone}
             onRetakeSale={handleReopenSale}
@@ -1340,7 +1658,8 @@ export default function App() {
         {activeView === 'invoices' && (
           <InvoicesView
             sales={storeState.sales}
-            storeName={storeState.storeName}
+            products={storeState.products}
+            storeName={receiptShopName}
             storeAddress={storeState.storeAddress}
             storePhone={storeState.storePhone}
             onRetakeSale={handleReopenSale}
@@ -1352,9 +1671,13 @@ export default function App() {
           <ManagerInventoryView
             products={storeState.products}
             stockAdjustments={storeState.stockAdjustments}
+            categories={storeCategories}
+            petTypes={storePetTypes}
             storeState={storeState}
             theme={theme}
             onRestoreStore={handleRestoreStore}
+            onRestoreProgress={handleRestoreProgress}
+            onRequestAdminAction={openAdminPinDialog}
             onSaveProduct={handleSaveProduct}
             onDeleteProduct={handleDeleteProduct}
             onAdjustStock={handleAdjustStock}
@@ -1374,13 +1697,154 @@ export default function App() {
           <ManagerAnalyticsView
             sales={storeState.sales}
             products={storeState.products}
+            categories={storeCategories}
             storeState={storeState}
             theme={theme}
             onRestoreStore={handleRestoreStore}
+            onRestoreProgress={handleRestoreProgress}
+            onRequestAdminAction={openAdminPinDialog}
             onNavigateInventory={() => setActiveView('stock')}
           />
         )}
+
+        {activeView === 'maintain' && (
+          <MaintainView
+            storeState={storeState}
+            theme={theme}
+            onSaveMaintain={handleSaveMaintain}
+            onRequestAdminAction={openAdminPinDialog}
+          />
+        )}
       </main>
+
+      {/* Restore Progress Locking Overlay */}
+      {restoreProgress && (
+        <div
+          className="fixed inset-0 z-[100] bg-black/60 backdrop-blur-xs flex items-center justify-center p-6"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="restore-progress-title"
+        >
+          <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl space-y-4 text-center">
+            <RefreshCw className="w-8 h-8 text-blue-600 animate-spin mx-auto" />
+            <div>
+              <h2
+                id="restore-progress-title"
+                className="text-base font-extrabold text-black"
+              >
+                Restoring Backup ({restoreProgress.percent}%)
+              </h2>
+              <p className="mt-1 text-xs font-semibold text-slate-600">
+                {restoreProgress.label}
+              </p>
+            </div>
+            <div className="h-3 w-full rounded-full bg-slate-200 overflow-hidden">
+              <div
+                style={{ width: `${restoreProgress.percent}%` }}
+                className="h-full bg-blue-600 transition-all duration-200"
+              />
+            </div>
+            <p className="text-[11px] font-semibold text-slate-500">
+              POS locked until restore completes. Do not close window.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Admin Password Confirmation Modal (Format DB / Clear Sales + Auto Master Backup) */}
+      {adminPinAction && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="admin-pin-title"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white text-black shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 bg-slate-50">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 text-red-600" />
+                <h2 id="admin-pin-title" className="text-base font-extrabold text-black">
+                  {adminPinAction === 'format'
+                    ? 'Format Master Database'
+                    : 'Clear All Sales'}
+                </h2>
+              </div>
+              <button
+                type="button"
+                disabled={adminPinBusy}
+                onClick={() => setAdminPinAction(null)}
+                aria-label="Close confirmation dialog"
+                className="rounded-lg p-1.5 text-slate-600 hover:bg-slate-200 hover:text-black"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleAdminPinSubmit(e)} className="p-5 space-y-4">
+              <p className="text-xs text-slate-700 leading-relaxed">
+                {adminPinAction === 'format'
+                  ? 'A complete Master Backup (.json with all photos and data) will download automatically first, then all products, sales, and stock movements will be wiped.'
+                  : 'A complete Master Backup (.json with all photos and data) will download automatically first, then all recorded sales invoices will be cleared.'}
+              </p>
+
+              <div>
+                <label
+                  htmlFor="admin-pin-input"
+                  className="block text-xs font-bold text-slate-800 mb-1"
+                >
+                  Admin Password
+                </label>
+                <div className="relative">
+                  <Lock className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                  <input
+                    id="admin-pin-input"
+                    type="password"
+                    autoFocus
+                    required
+                    value={adminPinInput}
+                    onChange={(e) => {
+                      setAdminPinInput(e.target.value);
+                      setAdminPinError(null);
+                    }}
+                    placeholder="Enter admin password"
+                    className="w-full rounded-xl border border-slate-300 bg-white py-2 pl-9 pr-3 font-mono text-sm text-black focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {adminPinError && (
+                <p role="alert" className="text-xs font-bold text-red-600">
+                  {adminPinError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={adminPinBusy}
+                  onClick={() => setAdminPinAction(null)}
+                  className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-black hover:bg-slate-100"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={adminPinBusy}
+                  className="rounded-xl bg-red-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-red-700 disabled:opacity-60"
+                >
+                  {adminPinBusy
+                    ? 'Backing up & Executing...'
+                    : adminPinAction === 'format'
+                      ? 'Backup & Format DB'
+                      : 'Backup & Clear Sales'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Shortcuts Modal */}
       {showShortcutsModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
@@ -1419,7 +1883,7 @@ export default function App() {
                 { keys: 'Alt+[ / Alt+]', desc: 'Switch invoice tabs' },
                 { keys: 'F9 / Alt+G', desc: 'Cycle menu category' },
                 { keys: 'Alt+I', desc: 'Edit invoice rows (+ / - / Del)' },
-                { keys: 'Alt+1 .. Alt+8', desc: 'Switch screen tabs' },
+                { keys: 'Alt+1 .. Alt+9', desc: 'Switch screen tabs' },
                 { keys: 'Alt+D', desc: 'Toggle Light / Dark mode' },
                 { keys: 'Esc', desc: 'Close modal / back to Search' },
               ].map((row) => (
@@ -1447,7 +1911,6 @@ export default function App() {
           </div>
         </div>
       )}
-      {connectionLostOverlay}
     </div>
   );
 }

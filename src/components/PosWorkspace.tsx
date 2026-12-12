@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   Bone,
   Cat,
@@ -10,7 +11,6 @@ import {
   Edit3,
   HeartPulse,
   LayoutGrid,
-  Minus,
   Package,
   Pill,
   Plus,
@@ -25,12 +25,14 @@ import {
   PET_CATEGORIES,
   type CartItem,
   type InvoiceDraft,
+  type LayoutConfig,
   type PaymentMethod,
   type PetCategory,
   type Product,
   type Sale,
 } from '../types/pos';
 import {
+  buildCustomUnregisteredCartItem,
   calculateCartTotals,
   computeCustomWeightPrice,
   computeWeightFromTargetPrice,
@@ -51,7 +53,7 @@ import {
 } from '../utils/soundFx';
 import { downloadReceiptPdf } from '../utils/receiptExport';
 
-const CATEGORY_ICONS: Record<'ALL' | PetCategory, typeof LayoutGrid> = {
+const CATEGORY_ICONS: Record<string, typeof LayoutGrid> = {
   ALL: LayoutGrid,
   'CAT FOOD': Cat,
   'DOG FOOD': Dog,
@@ -62,7 +64,7 @@ const CATEGORY_ICONS: Record<'ALL' | PetCategory, typeof LayoutGrid> = {
   'VETERINARY PRODUCT': Stethoscope,
 };
 
-const SHORT_CATEGORY_LABEL: Record<PetCategory, string> = {
+const SHORT_CATEGORY_LABEL: Record<string, string> = {
   'CAT FOOD': 'Cat Food',
   'DOG FOOD': 'Dog Food',
   'PUPPY FOOD': 'Puppy',
@@ -71,6 +73,65 @@ const SHORT_CATEGORY_LABEL: Record<PetCategory, string> = {
   'PET SUPPLEMENT': 'Supplement',
   'VETERINARY PRODUCT': 'Vet Care',
 };
+
+const INVOICE_TAB_PALETTES = [
+  {
+    active: 'border-blue-600 bg-blue-600 text-white shadow-xs',
+    inactive: 'border-blue-300 bg-blue-50 text-blue-900 hover:bg-blue-100',
+    subActive: 'text-blue-100',
+    subInactive: 'text-blue-700',
+    closeActive: 'text-blue-100 hover:bg-blue-700 hover:text-white',
+    closeInactive: 'text-blue-600 hover:bg-blue-200 hover:text-blue-900',
+  },
+  {
+    active: 'border-violet-600 bg-violet-600 text-white shadow-xs',
+    inactive: 'border-violet-300 bg-violet-50 text-violet-900 hover:bg-violet-100',
+    subActive: 'text-violet-100',
+    subInactive: 'text-violet-700',
+    closeActive: 'text-violet-100 hover:bg-violet-700 hover:text-white',
+    closeInactive: 'text-violet-600 hover:bg-violet-200 hover:text-violet-900',
+  },
+  {
+    active: 'border-amber-600 bg-amber-600 text-white shadow-xs',
+    inactive: 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100',
+    subActive: 'text-amber-100',
+    subInactive: 'text-amber-700',
+    closeActive: 'text-amber-100 hover:bg-amber-700 hover:text-white',
+    closeInactive: 'text-amber-700 hover:bg-amber-200 hover:text-amber-900',
+  },
+  {
+    active: 'border-cyan-700 bg-cyan-700 text-white shadow-xs',
+    inactive: 'border-cyan-300 bg-cyan-50 text-cyan-900 hover:bg-cyan-100',
+    subActive: 'text-cyan-100',
+    subInactive: 'text-cyan-800',
+    closeActive: 'text-cyan-100 hover:bg-cyan-800 hover:text-white',
+    closeInactive: 'text-cyan-700 hover:bg-cyan-200 hover:text-cyan-900',
+  },
+  {
+    active: 'border-rose-600 bg-rose-600 text-white shadow-xs',
+    inactive: 'border-rose-300 bg-rose-50 text-rose-900 hover:bg-rose-100',
+    subActive: 'text-rose-100',
+    subInactive: 'text-rose-700',
+    closeActive: 'text-rose-100 hover:bg-rose-700 hover:text-white',
+    closeInactive: 'text-rose-600 hover:bg-rose-200 hover:text-rose-900',
+  },
+  {
+    active: 'border-indigo-600 bg-indigo-600 text-white shadow-xs',
+    inactive: 'border-indigo-300 bg-indigo-50 text-indigo-900 hover:bg-indigo-100',
+    subActive: 'text-indigo-100',
+    subInactive: 'text-indigo-700',
+    closeActive: 'text-indigo-100 hover:bg-indigo-700 hover:text-white',
+    closeInactive: 'text-indigo-600 hover:bg-indigo-200 hover:text-indigo-900',
+  },
+];
+
+function getInvoiceTabPalette(inv: InvoiceDraft, idx: number) {
+  const match = inv.label.match(/(\d+)/);
+  const paletteIdx = match
+    ? (Math.max(1, Number.parseInt(match[1], 10)) - 1) % INVOICE_TAB_PALETTES.length
+    : idx % INVOICE_TAB_PALETTES.length;
+  return INVOICE_TAB_PALETTES[paletteIdx];
+}
 
 function ProductThumb({ product }: { product: Product }) {
   const [imgFailed, setImgFailed] = useState(false);
@@ -92,7 +153,7 @@ function ProductThumb({ product }: { product: Product }) {
             alt={product.name}
             referrerPolicy="no-referrer"
             onError={() => setImgFailed(true)}
-            className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+            className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-125"
           />
         )}
       </div>
@@ -102,8 +163,12 @@ function ProductThumb({ product }: { product: Product }) {
 
 interface PosWorkspaceProps {
   products: Product[];
+  categories?: string[];
   invoices: InvoiceDraft[];
   activeInvoiceId: string;
+  activeCashierName: string;
+  tabletMode?: boolean;
+  layoutConfig?: LayoutConfig;
   storeName: string;
   storeAddress: string;
   storePhone: string;
@@ -111,6 +176,8 @@ interface PosWorkspaceProps {
   onDismissCompletedSale: () => void;
   onReopenCompletedSale: (saleId: string) => void;
   externalFeedback?: { type: 'success' | 'error'; message: string } | null;
+  lowStockToast?: string | null;
+  onDismissLowStockToast?: () => void;
   externalCustomScan?: { product: Product; token: number } | null;
   onDismissExternalFeedback?: () => void;
   onConsumeExternalCustomScan?: () => void;
@@ -128,8 +195,12 @@ interface PosWorkspaceProps {
 
 export function PosWorkspace({
   products,
+  categories,
   invoices,
   activeInvoiceId,
+  activeCashierName,
+  tabletMode = false,
+  layoutConfig,
   storeName,
   storeAddress,
   storePhone,
@@ -137,6 +208,8 @@ export function PosWorkspace({
   onDismissCompletedSale,
   onReopenCompletedSale,
   externalFeedback = null,
+  lowStockToast = null,
+  onDismissLowStockToast,
   externalCustomScan = null,
   onDismissExternalFeedback,
   onConsumeExternalCustomScan,
@@ -148,6 +221,9 @@ export function PosWorkspace({
 }: PosWorkspaceProps) {
   const activeInvoice =
     invoices.find((inv) => inv.id === activeInvoiceId) ?? invoices[0];
+
+  const categoryList =
+    categories && categories.length > 0 ? categories : [...PET_CATEGORIES];
 
   const [barcodeOrSearch, setBarcodeOrSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<'ALL' | PetCategory>('ALL');
@@ -164,10 +240,19 @@ export function PosWorkspace({
     mode: 'add' | 'edit';
   } | null>(null);
   const [customEntryMode, setCustomEntryMode] = useState<'price' | 'weight'>('price');
-  const [priceInput, setPriceInput] = useState('200');
+  const [priceInput, setPriceInput] = useState('');
   const [weightUnit, setWeightUnit] = useState<'g' | 'kg'>('g');
   const [weightInput, setWeightInput] = useState('500');
   const [customWeightError, setCustomWeightError] = useState<string | null>(null);
+
+  // Unregistered Custom Item Modal
+  const [showUnregisteredModal, setShowUnregisteredModal] = useState(false);
+  const [unregName, setUnregName] = useState('');
+  const [unregPrice, setUnregPrice] = useState('');
+  const [unregWeight, setUnregWeight] = useState('');
+  const [unregWeightUnit, setUnregWeightUnit] = useState<'g' | 'kg'>('g');
+  const [unregQty, setUnregQty] = useState('');
+  const [unregError, setUnregError] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const cashInputRef = useRef<HTMLInputElement>(null);
@@ -197,10 +282,19 @@ export function PosWorkspace({
   customWeightPromptRef.current = customWeightPrompt;
   const completedSaleSummaryRef = useRef(completedSaleSummary);
   completedSaleSummaryRef.current = completedSaleSummary;
+  const tabletModeRef = useRef(tabletMode);
+  tabletModeRef.current = tabletMode;
 
   const focusSearchInput = (selectText = false) => {
+    if (tabletModeRef.current) return;
     requestAnimationFrame(() => {
-      if (customWeightPromptRef.current || completedSaleSummaryRef.current) return;
+      if (
+        tabletModeRef.current ||
+        customWeightPromptRef.current ||
+        completedSaleSummaryRef.current
+      ) {
+        return;
+      }
       if (document.activeElement?.closest('[role="dialog"]')) return;
       setInvoiceFocusActive(false);
       searchInputRef.current?.focus();
@@ -271,32 +365,36 @@ export function PosWorkspace({
     }, 3200);
   };
 
-  // Auto-focus barcode/search input on POS load
   useEffect(() => {
+    if (tabletModeRef.current) return;
     const timer = setTimeout(() => {
-      if (!customWeightPromptRef.current && !completedSaleSummaryRef.current) {
+      if (
+        !tabletModeRef.current &&
+        !customWeightPromptRef.current &&
+        !completedSaleSummaryRef.current
+      ) {
         searchInputRef.current?.focus();
       }
     }, 40);
     return () => clearTimeout(timer);
   }, []);
 
-  // Return cursor to search after closing post-sale summary or focus Done button when it opens
   const prevCompletedSaleIdRef = useRef<string | null>(null);
   useEffect(() => {
     const prevId = prevCompletedSaleIdRef.current;
     const currId = completedSaleSummary?.id ?? null;
     prevCompletedSaleIdRef.current = currId;
     if (currId && currId !== prevId) {
-      setTimeout(() => {
-        doneButtonRef.current?.focus();
-      }, 25);
+      if (!tabletModeRef.current) {
+        setTimeout(() => {
+          doneButtonRef.current?.focus();
+        }, 25);
+      }
     } else if (!currId && prevId) {
       focusSearchInput();
     }
   }, [completedSaleSummary]);
 
-  // Return cursor to search whenever custom weight/price modal closes
   const wasCustomModalOpenRef = useRef<boolean>(false);
   useEffect(() => {
     const isOpen = Boolean(customWeightPrompt);
@@ -323,20 +421,22 @@ export function PosWorkspace({
           setWeightInput(String(roundQty(existing.quantity)));
         }
       } else {
-        setPriceInput('200');
+        setPriceInput('');
         setWeightUnit('g');
         setWeightInput('500');
       }
     } else {
-      setPriceInput('200');
+      // Keep default By Price (Rs.) input empty rather than pre-typing 200
+      setPriceInput('');
       setWeightUnit('g');
       setWeightInput('500');
     }
     setCustomWeightPrompt({ product, mode });
-    setTimeout(() => {
-      priceInputRef.current?.focus();
-      priceInputRef.current?.select();
-    }, 20);
+    if (!tabletModeRef.current) {
+      setTimeout(() => {
+        priceInputRef.current?.focus();
+      }, 20);
+    }
   };
 
   useEffect(() => {
@@ -428,7 +528,9 @@ export function PosWorkspace({
     p.sku.toLowerCase().includes(searchQ);
 
   const visibleCategories =
-    selectedCategory === 'ALL' ? PET_CATEGORIES : [selectedCategory];
+    selectedCategory === 'ALL'
+      ? categoryList
+      : [selectedCategory];
 
   const groupedSections = visibleCategories
     .map((cat) => ({
@@ -441,7 +543,6 @@ export function PosWorkspace({
     .flatMap((sec) => sec.items)
     .filter((p) => roundQty(p.stock) > 0);
 
-  // Always auto-select first matching top-left item on search/category change
   useEffect(() => {
     navigatedWithArrowsRef.current = false;
     const firstId = selectableProducts[0]?.id ?? null;
@@ -449,7 +550,6 @@ export function PosWorkspace({
     setHighlightedProductId(firstId);
   }, [searchQ, selectedCategory]);
 
-  // Keep highlight valid if product stock changes
   useEffect(() => {
     const curr = highlightedProductIdRef.current;
     if (!curr || !selectableProducts.some((p) => p.id === curr)) {
@@ -587,6 +687,52 @@ export function PosWorkspace({
     playErrorSound();
     showToast('error', `No match for "${code}"`);
     focusSearchInput(true);
+  };
+
+  const openUnregisteredItemModal = () => {
+    playActionSound();
+    setUnregName('');
+    setUnregPrice('');
+    setUnregWeight('');
+    setUnregWeightUnit('g');
+    setUnregQty('');
+    setUnregError(null);
+    setShowUnregisteredModal(true);
+  };
+
+  const handleAddUnregisteredItem = (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsedPrice = unregPrice.trim() ? Number.parseFloat(unregPrice) : null;
+    const parsedWeight = unregWeight.trim() ? Number.parseFloat(unregWeight) : null;
+    const parsedQty = unregQty.trim() ? Number.parseFloat(unregQty) : null;
+
+    const item = buildCustomUnregisteredCartItem({
+      name: unregName.trim() || undefined,
+      price: parsedPrice,
+      weight: parsedWeight,
+      weightUnit: unregWeightUnit,
+      quantity: parsedQty,
+    });
+
+    if (!item) {
+      playErrorSound();
+      setUnregError('Fill at least one field: Price, Weight, or Quantity');
+      return;
+    }
+
+    setCheckoutError(null);
+    onUpdateInvoice(activeInvoice.id, (inv) => ({
+      ...inv,
+      items: [...inv.items, item],
+    }));
+
+    playAddSound();
+    showToast(
+      'success',
+      `Added ${item.name} · ${formatCurrency(roundMoney(item.unitPrice * item.quantity))}`,
+    );
+    setShowUnregisteredModal(false);
+    focusSearchInput();
   };
 
   const parsedPriceNum = Number.parseFloat(priceInput);
@@ -794,10 +940,17 @@ export function PosWorkspace({
     setCheckoutError(null);
   };
 
-  // Full keyboard-only control across POS workspace & modals
   const posKeyHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
   posKeyHandlerRef.current = (e: KeyboardEvent) => {
     if (document.querySelector('[aria-labelledby="keyboard-shortcuts-title"]')) {
+      return;
+    }
+
+    if (showUnregisteredModal) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setShowUnregisteredModal(false);
+      }
       return;
     }
 
@@ -845,11 +998,13 @@ export function PosWorkspace({
         const nextMode = customEntryMode === 'price' ? 'weight' : 'price';
         setCustomEntryMode(nextMode);
         setCustomWeightError(null);
-        setTimeout(() => {
-          const targetRef = nextMode === 'price' ? priceInputRef : weightInputRef;
-          targetRef.current?.focus();
-          targetRef.current?.select();
-        }, 15);
+        if (!tabletModeRef.current) {
+          setTimeout(() => {
+            const targetRef = nextMode === 'price' ? priceInputRef : weightInputRef;
+            targetRef.current?.focus();
+            targetRef.current?.select();
+          }, 15);
+        }
         return;
       }
       if (customEntryMode === 'weight' && e.altKey && e.key.toLowerCase() === 'g') {
@@ -866,7 +1021,9 @@ export function PosWorkspace({
 
     if (e.key === 'F2') {
       e.preventDefault();
-      focusSearchInput(true);
+      if (!tabletModeRef.current) {
+        focusSearchInput(true);
+      }
       return;
     }
 
@@ -883,10 +1040,12 @@ export function PosWorkspace({
         }));
       }
       setInvoiceFocusActive(false);
-      setTimeout(() => {
-        cashInputRef.current?.focus();
-        cashInputRef.current?.select();
-      }, 20);
+      if (!tabletModeRef.current) {
+        setTimeout(() => {
+          cashInputRef.current?.focus();
+          cashInputRef.current?.select();
+        }, 20);
+      }
       return;
     }
 
@@ -940,7 +1099,7 @@ export function PosWorkspace({
 
     if (e.key === 'F9' || (e.altKey && e.key.toLowerCase() === 'g')) {
       e.preventDefault();
-      const cats: Array<'ALL' | PetCategory> = ['ALL', ...PET_CATEGORIES];
+      const cats: Array<'ALL' | PetCategory> = ['ALL', ...categoryList];
       const idx = cats.indexOf(selectedCategory);
       const next = cats[(idx + 1) % cats.length];
       playActionSound();
@@ -1083,48 +1242,71 @@ export function PosWorkspace({
       : null;
 
   return (
-    <div className="flex flex-col md:flex-row gap-3.5 md:h-[calc(100vh-80px)] md:overflow-hidden items-stretch">
-      {/* Floating Compact Notification Toast (Left side, animates in, never overlaps invoice) */}
-      {activeToast && (
-        <div
-          key={activeToast.key}
-          role="status"
-          className={`fixed bottom-4 left-4 z-50 max-w-sm animate-toast-left flex items-center gap-2.5 rounded-xl border px-4 py-2.5 text-sm font-semibold shadow-xl ${
-            activeToast.type === 'success'
-              ? 'border-slate-200 bg-white text-black'
-              : 'border-red-300 bg-red-50 text-red-900'
-          }`}
-        >
-          {activeToast.type === 'success' ? (
-            <Check className="w-4 h-4 text-blue-600 shrink-0" />
-          ) : (
-            <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-          )}
-          <span className="truncate">{activeToast.message}</span>
-          <button
-            type="button"
-            onClick={() => {
-              if (activeToast.isExternal) onDismissExternalFeedback?.();
-              else setToastFeedback(null);
-            }}
-            aria-label="Dismiss notification"
-            className="text-slate-500 hover:text-black shrink-0"
+    <div className="flex flex-col md:flex-row gap-3 md:h-[calc(100vh-80px)] md:overflow-hidden items-stretch">
+      {/* Left Floating Notifications (Low Stock & Action Toasts) */}
+      <div className="fixed bottom-4 left-4 z-50 flex flex-col gap-2 max-w-sm">
+        {lowStockToast && (
+          <div
+            role="alert"
+            className="animate-toast-left flex items-center gap-2.5 rounded-xl border border-amber-400 bg-amber-50 px-4 py-2.5 text-sm font-bold text-amber-900 shadow-xl"
           >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
+            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+            <span className="truncate">{lowStockToast}</span>
+            {onDismissLowStockToast && (
+              <button
+                type="button"
+                onClick={onDismissLowStockToast}
+                aria-label="Dismiss low stock alert"
+                className="text-amber-700 hover:text-black shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
 
-      {/* Left/Center Column: Invoice Tabs + Categories + Search + Scrollable Menu */}
-      <section className="flex-1 min-w-0 min-h-0 flex flex-col gap-2.5">
-        {/* Compact Multi-Invoice Tabs */}
+        {activeToast && (
+          <div
+            key={activeToast.key}
+            role="status"
+            className={`animate-toast-left flex items-center gap-2.5 rounded-xl border px-4 py-2.5 text-sm font-semibold shadow-xl ${
+              activeToast.type === 'success'
+                ? 'border-slate-200 bg-white text-black'
+                : 'border-red-300 bg-red-50 text-red-900'
+            }`}
+          >
+            {activeToast.type === 'success' ? (
+              <Check className="w-4 h-4 text-blue-600 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+            )}
+            <span className="truncate">{activeToast.message}</span>
+            <button
+              type="button"
+              onClick={() => {
+                if (activeToast.isExternal) onDismissExternalFeedback?.();
+                else setToastFeedback(null);
+              }}
+              aria-label="Dismiss notification"
+              className="text-slate-500 hover:text-black shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Left/Center Column: Color-Coded Invoice Tabs + Single-Line Categories + Search + Custom + Menu */}
+      <section className="flex-1 min-w-0 min-h-0 flex flex-col gap-2">
+        {/* Individual Colored Multi-Invoice Tabs */}
         <div
           className="shrink-0 flex items-center gap-1.5 overflow-x-auto pb-0.5"
           role="tablist"
           aria-label="Active invoices"
         >
-          {invoices.map((inv) => {
+          {invoices.map((inv, idx) => {
             const isActive = inv.id === activeInvoice.id;
+            const palette = getInvoiceTabPalette(inv, idx);
             const itemCount = inv.items.reduce(
               (sum, i) => sum + (i.isCustomQuantity ? 1 : i.quantity),
               0,
@@ -1134,9 +1316,7 @@ export function PosWorkspace({
               <div
                 key={inv.id}
                 className={`inline-flex items-center rounded-xl border transition-colors shrink-0 ${
-                  isActive
-                    ? 'border-blue-600 bg-blue-600 text-white shadow-xs'
-                    : 'border-slate-200 bg-white text-black hover:bg-slate-50'
+                  isActive ? palette.active : palette.inactive
                 }`}
               >
                 <button
@@ -1150,12 +1330,12 @@ export function PosWorkspace({
                     setCheckoutError(null);
                     focusSearchInput();
                   }}
-                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold whitespace-nowrap"
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-extrabold whitespace-nowrap"
                 >
                   <span>{inv.label}</span>
                   <span
                     className={`font-mono text-[11px] tabular-nums ${
-                      isActive ? 'text-blue-100' : 'text-slate-600'
+                      isActive ? palette.subActive : palette.subInactive
                     }`}
                   >
                     ({itemCount} · {formatCurrency(invTotals.total)})
@@ -1171,9 +1351,7 @@ export function PosWorkspace({
                   }}
                   aria-label={`Close ${inv.label}`}
                   className={`mr-1 rounded-lg p-1 transition-colors ${
-                    isActive
-                      ? 'text-blue-100 hover:bg-blue-700 hover:text-white'
-                      : 'text-slate-500 hover:bg-slate-200 hover:text-black'
+                    isActive ? palette.closeActive : palette.closeInactive
                   }`}
                 >
                   <X className="w-3 h-3" />
@@ -1197,13 +1375,14 @@ export function PosWorkspace({
           </button>
         </div>
 
-        {/* Category Cards (Reference Theme Style) */}
+        {/* Single-Line Compact Category Filter Bar */}
         <div
-          className="shrink-0 grid grid-cols-2 sm:grid-cols-4 gap-2"
+          data-testid="pos-category-strip"
+          className="shrink-0 flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5"
           role="tablist"
-          aria-label="Item categories"
+          aria-label={layoutConfig?.categoriesTitle || 'Item categories'}
         >
-          {(['ALL', ...PET_CATEGORIES] as const).map((cat) => {
+          {(['ALL', ...categoryList] as const).map((cat) => {
             const active = selectedCategory === cat;
             const Icon = CATEGORY_ICONS[cat] ?? Package;
             const catCount =
@@ -1221,95 +1400,108 @@ export function PosWorkspace({
                   setSelectedCategory(cat);
                   focusSearchInput();
                 }}
-                className={`flex items-center gap-2.5 rounded-xl bg-white px-2.5 py-2 text-left transition-all shadow-xs ${
+                className={`inline-flex items-center gap-1.5 rounded-xl bg-white px-2.5 py-1.5 text-left transition-all whitespace-nowrap shrink-0 shadow-xs ${
                   active
-                    ? 'border-2 border-blue-600'
+                    ? 'border-2 border-blue-600 bg-blue-50/50'
                     : 'border border-slate-200 hover:border-slate-300'
                 }`}
               >
                 <span
-                  className={`h-8 w-8 rounded-full flex items-center justify-center shrink-0 transition-colors ${
+                  className={`h-6 w-6 rounded-full flex items-center justify-center shrink-0 transition-colors ${
                     active
                       ? 'bg-blue-600 text-white'
                       : 'bg-slate-100 text-slate-700'
                   }`}
                 >
-                  <Icon className="w-4 h-4" />
+                  <Icon className="w-3.5 h-3.5" />
                 </span>
-                <div className="min-w-0">
-                  <span
-                    className={`block truncate text-[11px] font-bold leading-tight ${
-                      active ? 'text-blue-700' : 'text-black'
-                    }`}
-                  >
-                    {cat === 'ALL' ? 'All Menu' : cat}
-                  </span>
-                  <span className="block text-[10px] font-medium text-slate-500 tabular-nums">
-                    {catCount} Items
-                  </span>
-                </div>
+                <span
+                  className={`text-[11px] font-extrabold leading-none ${
+                    active ? 'text-blue-700' : 'text-black'
+                  }`}
+                >
+                  {cat === 'ALL' ? 'All Menu' : SHORT_CATEGORY_LABEL[cat] ?? cat}
+                </span>
+                <span className="font-mono text-[10px] font-bold text-slate-500 tabular-nums">
+                  {catCount}
+                </span>
               </button>
             );
           })}
         </div>
 
-        {/* Barcode / Search Input (Auto-focused, Enter adds top-left / highlighted item) */}
-        <form onSubmit={handleSearchOrScanSubmit} className="relative shrink-0">
-          <label htmlFor="pos-barcode-search" className="sr-only">
-            Barcode or product search
-          </label>
-          <input
-            id="pos-barcode-search"
-            ref={searchInputRef}
-            type="text"
-            value={barcodeOrSearch}
-            onFocus={() => setInvoiceFocusActive(false)}
-            onChange={(e) => handleBarcodeOrSearchChange(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.ctrlKey && e.key === 'Enter') {
-                e.preventDefault();
-                return;
-              }
-              const input = e.currentTarget;
-              if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                moveMenuHighlight('down');
-                return;
-              }
-              if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                moveMenuHighlight('up');
-                return;
-              }
-              if (e.key === 'ArrowRight') {
-                if (
-                  navigatedWithArrowsRef.current ||
-                  (input.selectionStart === input.value.length &&
-                    input.selectionEnd === input.value.length)
-                ) {
+        {/* Barcode / Search Input + Right-side Custom Unregistered Item Button */}
+        <div className="shrink-0 flex items-center gap-2">
+          <form onSubmit={handleSearchOrScanSubmit} className="relative flex-1 min-w-0">
+            <label htmlFor="pos-barcode-search" className="sr-only">
+              Barcode or product search
+            </label>
+            <input
+              id="pos-barcode-search"
+              ref={searchInputRef}
+              type="text"
+              value={barcodeOrSearch}
+              onFocus={() => setInvoiceFocusActive(false)}
+              onChange={(e) => handleBarcodeOrSearchChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.ctrlKey && e.key === 'Enter') {
                   e.preventDefault();
-                  moveMenuHighlight('right');
+                  return;
                 }
-                return;
-              }
-              if (e.key === 'ArrowLeft') {
-                if (navigatedWithArrowsRef.current || input.value.length === 0) {
+                const input = e.currentTarget;
+                if (e.key === 'ArrowDown') {
                   e.preventDefault();
-                  moveMenuHighlight('left');
+                  moveMenuHighlight('down');
+                  return;
                 }
-                return;
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  moveMenuHighlight('up');
+                  return;
+                }
+                if (e.key === 'ArrowRight') {
+                  if (
+                    navigatedWithArrowsRef.current ||
+                    (input.selectionStart === input.value.length &&
+                      input.selectionEnd === input.value.length)
+                  ) {
+                    e.preventDefault();
+                    moveMenuHighlight('right');
+                  }
+                  return;
+                }
+                if (e.key === 'ArrowLeft') {
+                  if (navigatedWithArrowsRef.current || input.value.length === 0) {
+                    e.preventDefault();
+                    moveMenuHighlight('left');
+                  }
+                  return;
+                }
+                if (e.key === 'Escape' && input.value.length > 0) {
+                  e.preventDefault();
+                  navigatedWithArrowsRef.current = false;
+                  setBarcodeOrSearch('');
+                }
+              }}
+              placeholder={
+                layoutConfig?.searchPlaceholder ||
+                'Barcode / Item (F2) · Arrow keys to jump · Enter to add'
               }
-              if (e.key === 'Escape' && input.value.length > 0) {
-                e.preventDefault();
-                navigatedWithArrowsRef.current = false;
-                setBarcodeOrSearch('');
-              }
-            }}
-            placeholder="Barcode / Item (F2) · Arrow keys to jump · Enter to add"
-            className="w-full rounded-xl border border-slate-200 bg-white py-2.5 pl-4 pr-10 text-sm text-black placeholder:text-slate-400 focus:border-blue-600 focus:outline-none shadow-xs"
-          />
-          <Search className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
-        </form>
+              className="w-full rounded-xl border border-slate-200 bg-white py-2 pl-4 pr-10 text-sm text-black placeholder:text-slate-400 focus:border-blue-600 focus:outline-none shadow-xs"
+            />
+            <Search className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
+          </form>
+
+          <button
+            type="button"
+            onClick={openUnregisteredItemModal}
+            aria-label="Add custom unregistered item"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 shadow-xs"
+          >
+            <Plus className="w-4 h-4" />
+            Custom
+          </button>
+        </div>
 
         {/* Independent Scrollbar for Menu Grid */}
         <div
@@ -1379,7 +1571,7 @@ export function PosWorkspace({
                                     ? `${roundQty(product.stock)}${
                                         product.isCustomQuantity ? 'kg' : ''
                                       } low`
-                                    : SHORT_CATEGORY_LABEL[product.category]}
+                                    : SHORT_CATEGORY_LABEL[product.category] ?? product.category}
                               </span>
                               <span className="font-mono text-xs sm:text-sm font-extrabold text-black tabular-nums whitespace-nowrap">
                                 {formatCurrency(product.price)}
@@ -1397,17 +1589,19 @@ export function PosWorkspace({
         </div>
       </section>
 
-      {/* Right: Full-Height Reserved Area for Active Invoice Panel */}
+      {/* Right: Thinner Reserved Area for Active Invoice Panel */}
       <section
         data-testid="invoice-panel-section"
-        className="w-full md:w-[424px] lg:w-[464px] shrink-0 md:h-full rounded-2xl border border-slate-200 bg-white p-3 flex flex-col gap-2 shadow-sm overflow-hidden"
+        className="w-full md:w-[376px] lg:w-[404px] shrink-0 md:h-full rounded-2xl border border-slate-200 bg-white p-2.5 flex flex-col gap-2 shadow-sm overflow-hidden"
       >
         <div className="flex-1 min-h-0 flex flex-col gap-2">
-          {/* Invoice Header: Cashier + Online Payment Tick */}
-          <div className="shrink-0 flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
+          {/* Invoice Header: Logged-in Cashier + Online Payment Tick */}
+          <div className="shrink-0 flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5">
             <div className="text-xs font-semibold text-slate-700">
-              Cashier:{' '}
-              <span className="font-mono font-bold text-black">tharushi</span>
+              {layoutConfig?.invoiceCashierLabel || 'Cashier'}:{' '}
+              <span className="font-mono font-bold text-black">
+                {activeCashierName}
+              </span>
             </div>
             <label
               htmlFor="invoice-online-payment"
@@ -1433,7 +1627,7 @@ export function PosWorkspace({
             </label>
           </div>
 
-          {/* Independent Scrollbar Line Items Table */}
+          {/* Independent Scrollbar Line Items Table (No + / - buttons inside invoice rows) */}
           <div
             ref={invoicePaneRef}
             tabIndex={0}
@@ -1449,9 +1643,9 @@ export function PosWorkspace({
               <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-700">
                 <tr>
                   <th className="py-2 px-2">Item</th>
-                  <th className="py-2 px-1 text-center w-[118px]">Qty</th>
-                  <th className="py-2 pr-2 pl-1 text-right w-[96px]">Amt</th>
-                  <th className="py-2 pr-2 pl-1 text-center w-9"></th>
+                  <th className="py-2 px-1 text-center w-[72px]">Qty</th>
+                  <th className="py-2 pr-1.5 pl-1 text-right w-[90px]">Amt</th>
+                  <th className="py-2 pr-2 pl-1 text-center w-8"></th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
@@ -1477,19 +1671,18 @@ export function PosWorkspace({
                         className={rowSelected ? 'bg-blue-50' : 'hover:bg-slate-50'}
                       >
                         <td className="py-2 px-2 min-w-0">
-                          <p className="text-sm font-bold text-black leading-tight line-clamp-2">
+                          <p className="text-xs sm:text-sm font-bold text-black leading-tight line-clamp-2">
                             {item.name}
                           </p>
-                          {item.isCustomQuantity && (
+                          {item.isCustomQuantity && !item.isUnregistered && catalogProd && (
                             <div className="mt-1">
                               <button
                                 type="button"
                                 onClick={() =>
-                                  catalogProd &&
                                   openCustomWeightPrompt(catalogProd, 'edit')
                                 }
                                 aria-label={`Edit weight for ${item.name}`}
-                                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-slate-100 px-2 py-0.5 font-mono text-xs font-bold text-black hover:border-blue-600 hover:bg-blue-600 hover:text-white transition-colors whitespace-nowrap"
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-bold text-black hover:border-blue-600 hover:bg-blue-600 hover:text-white transition-colors whitespace-nowrap"
                               >
                                 <Edit3 className="w-3 h-3 shrink-0" />
                                 <span>{formatCompactWeightLabel(item.quantity)}</span>
@@ -1497,55 +1690,36 @@ export function PosWorkspace({
                             </div>
                           )}
                         </td>
-                          <td className="py-2 px-1">
-                            <div className="flex items-center justify-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => updateItemQty(item.productId, 1)}
-                                aria-label={`Increase ${item.name}`}
-                                className="h-6 w-6 rounded-full bg-blue-600 text-white hover:bg-blue-700 inline-flex items-center justify-center shrink-0"
-                              >
-                                <Plus className="w-3.5 h-3.5" />
-                              </button>
-                              <span className="min-w-[3.25rem] px-0.5 text-center font-mono text-xs font-bold text-black tabular-nums whitespace-nowrap">
-                                {item.isCustomQuantity
-                                  ? formatCompactWeightLabel(item.quantity)
-                                  : roundQty(item.quantity)}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => updateItemQty(item.productId, -1)}
-                                aria-label={`Decrease ${item.name}`}
-                                className="h-6 w-6 rounded-full border border-slate-200 bg-slate-100 text-black hover:bg-slate-200 inline-flex items-center justify-center shrink-0"
-                              >
-                                <Minus className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </td>
-                          <td className="py-2 pr-2 pl-1 text-right font-mono text-xs font-extrabold text-black tabular-nums whitespace-nowrap">
-                            {formatCurrency(roundMoney(item.unitPrice * item.quantity))}
-                          </td>
-                          <td className="py-2 pr-2 pl-1 text-center">
-                            <button
-                              type="button"
-                              onClick={() => removeItem(item.productId)}
-                              aria-label={`Remove ${item.name}`}
-                              className="h-6 w-6 rounded-lg bg-red-600 text-white hover:bg-red-700 inline-flex items-center justify-center shrink-0"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
+                        <td className="py-2 px-1 text-center font-mono text-xs font-extrabold text-black tabular-nums whitespace-nowrap">
+                          {item.isCustomQuantity
+                            ? formatCompactWeightLabel(item.quantity)
+                            : roundQty(item.quantity)}
+                        </td>
+                        <td className="py-2 pr-1.5 pl-1 text-right font-mono text-xs font-extrabold text-black tabular-nums whitespace-nowrap">
+                          {formatCurrency(roundMoney(item.unitPrice * item.quantity))}
+                        </td>
+                        <td className="py-2 pr-2 pl-1 text-center">
+                          <button
+                            type="button"
+                            onClick={() => removeItem(item.productId)}
+                            aria-label={`Remove ${item.name}`}
+                            className="h-6 w-6 rounded-lg bg-red-600 text-white hover:bg-red-700 inline-flex items-center justify-center shrink-0"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
 
-            {/* Cash Collected & Return Cash Calculation (when Cash default) */}
-            {!isOnline && (
-              <div className="shrink-0 rounded-xl border border-slate-200 bg-slate-50 p-2.5 space-y-2">
+          {/* Cash Collected & Return Cash Calculation (Quick buttons always shown on Tablet Mode or Cash) */}
+          {(!isOnline || tabletMode) && (
+            <div className="shrink-0 rounded-xl border border-slate-200 bg-slate-50 p-2 space-y-1.5">
+              {!isOnline && (
                 <div className="flex items-center justify-between gap-2">
                   <label
                     htmlFor="pos-cash-collected"
@@ -1599,50 +1773,53 @@ export function PosWorkspace({
                       }}
                       onBlur={() => flushCashToInvoice(activeInvoice.id)}
                       placeholder={totals.total > 0 ? totals.total.toFixed(0) : '0'}
-                      className="w-32 rounded-lg border border-slate-300 bg-white py-1.5 px-2.5 text-right font-mono text-lg font-extrabold text-black focus:border-blue-600 focus:outline-none"
+                      className="w-28 rounded-lg border border-slate-300 bg-white py-1 px-2 text-right font-mono text-base font-extrabold text-black focus:border-blue-600 focus:outline-none"
                     />
                   </div>
                 </div>
+              )}
 
-                <div
-                  className="grid grid-cols-3 gap-1.5"
-                  role="group"
-                  aria-label="Quick collected cash amounts"
-                >
-                  {quickCashNotes.map((amt) => {
-                    const strAmt = String(amt);
-                    const isSelected = cashInputLocal.trim() === strAmt;
-                    return (
-                      <button
-                        key={amt}
-                        type="button"
-                        onClick={() => {
-                          playActionSound();
-                          if (cashFlushTimerRef.current) {
-                            clearTimeout(cashFlushTimerRef.current);
-                            cashFlushTimerRef.current = null;
-                          }
-                          cashDirtyLocalRef.current = false;
-                          cashInputLocalRef.current = strAmt;
-                          setCashInputLocal(strAmt);
-                          setCheckoutError(null);
-                          onUpdateInvoice(activeInvoice.id, (inv) => ({
-                            ...inv,
-                            cashTenderedInput: strAmt,
-                          }));
-                        }}
-                        className={`h-10 rounded-xl border font-mono text-sm font-extrabold tabular-nums transition-colors ${
-                          isSelected
-                            ? 'border-blue-600 bg-blue-600 text-white shadow-xs'
-                            : 'border-slate-300 bg-white text-black hover:bg-blue-600 hover:text-white hover:border-blue-600'
-                        }`}
-                      >
-                        {amt}
-                      </button>
-                    );
-                  })}
-                </div>
+              <div
+                className="grid grid-cols-3 gap-1.5"
+                role="group"
+                aria-label="Quick collected cash amounts"
+              >
+                {quickCashNotes.map((amt) => {
+                  const strAmt = String(amt);
+                  const isSelected = !isOnline && cashInputLocal.trim() === strAmt;
+                  return (
+                    <button
+                      key={amt}
+                      type="button"
+                      onClick={() => {
+                        playActionSound();
+                        if (cashFlushTimerRef.current) {
+                          clearTimeout(cashFlushTimerRef.current);
+                          cashFlushTimerRef.current = null;
+                        }
+                        cashDirtyLocalRef.current = false;
+                        cashInputLocalRef.current = strAmt;
+                        setCashInputLocal(strAmt);
+                        setCheckoutError(null);
+                        onUpdateInvoice(activeInvoice.id, (inv) => ({
+                          ...inv,
+                          paymentMethod: 'cash',
+                          cashTenderedInput: strAmt,
+                        }));
+                      }}
+                      className={`h-9 rounded-xl border font-mono text-xs sm:text-sm font-extrabold tabular-nums transition-colors ${
+                        isSelected
+                          ? 'border-blue-600 bg-blue-600 text-white shadow-xs'
+                          : 'border-slate-300 bg-white text-black hover:bg-blue-600 hover:text-white hover:border-blue-600'
+                      }`}
+                    >
+                      {amt}
+                    </button>
+                  );
+                })}
+              </div>
 
+              {!isOnline && (
                 <div className="flex items-center justify-between pt-0.5 tabular-nums whitespace-nowrap">
                   <span className="text-xs font-bold uppercase tracking-wide text-slate-600">
                     Return Cash
@@ -1651,55 +1828,55 @@ export function PosWorkspace({
                     {formatCurrency(returnCash)}
                   </span>
                 </div>
-              </div>
-            )}
-          </div>
+              )}
+            </div>
+          )}
+        </div>
 
-          {/* Bottom Bar: Total Left (Big Font, Black BG) + Close Sale Right */}
-          <div className="shrink-0 space-y-2 pt-0.5">
-            {checkoutError && (
-              <p role="alert" className="text-xs font-bold text-red-600">
-                {checkoutError}
-              </p>
-            )}
+        {/* Bottom Bar: Total Left + Close Sale Right */}
+        <div className="shrink-0 space-y-1.5 pt-0.5">
+          {checkoutError && (
+            <p role="alert" className="text-xs font-bold text-red-600">
+              {checkoutError}
+            </p>
+          )}
 
-            <div className="grid grid-cols-12 gap-2 items-stretch">
-              <div className="col-span-7 rounded-xl bg-black border border-black px-3 py-2.5 flex flex-col justify-center overflow-hidden">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-300">
-                  Total
-                </span>
-                <span className="font-mono text-lg sm:text-xl font-extrabold text-white tabular-nums leading-tight whitespace-nowrap">
-                  {formatCurrency(totals.total)}
-                </span>
-              </div>
-
-              <button
-                type="button"
-                onClick={handleCheckout}
-                disabled={activeInvoice.items.length === 0}
-                className="col-span-5 rounded-xl bg-blue-600 px-3 py-2.5 text-base font-extrabold text-white hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shadow-xs"
-              >
-                Close Sale
-              </button>
+          <div className="grid grid-cols-12 gap-2 items-stretch">
+            <div className="col-span-7 rounded-xl bg-black border border-black px-3 py-2 flex flex-col justify-center overflow-hidden">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-300">
+                Total
+              </span>
+              <span className="font-mono text-lg sm:text-xl font-extrabold text-white tabular-nums leading-tight whitespace-nowrap">
+                {formatCurrency(totals.total)}
+              </span>
             </div>
 
-            {activeInvoice.items.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  handleClearInvoice();
-                  focusSearchInput();
-                }}
-                className="w-full rounded-xl border border-red-200 bg-red-50 py-1.5 text-xs font-bold text-red-700 hover:bg-red-600 hover:text-white transition-colors"
-              >
-                Clear {activeInvoice.label}
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={handleCheckout}
+              disabled={activeInvoice.items.length === 0}
+              className="col-span-5 rounded-xl bg-blue-600 px-3 py-2 text-sm sm:text-base font-extrabold text-white hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shadow-xs"
+            >
+              {layoutConfig?.closeSaleButtonText || 'Close Sale'}
+            </button>
           </div>
-        </section>
-      {/* Wrapper end cleanly aligns right full-height invoice pane */}
 
-      {/* Custom Weight Popup Modal (Heading = Selected Item Name, Big kg/g Preset Buttons) */}
+          {activeInvoice.items.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                handleClearInvoice();
+                focusSearchInput();
+              }}
+              className="w-full rounded-xl border border-red-200 bg-red-50 py-1.5 text-xs font-bold text-red-700 hover:bg-red-600 hover:text-white transition-colors"
+            >
+              Clear {activeInvoice.label}
+            </button>
+          )}
+        </div>
+      </section>
+
+      {/* Custom Weight Popup Modal (Price input starts empty) */}
       {customWeightPrompt && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
@@ -1742,7 +1919,6 @@ export function PosWorkspace({
                 </span>
               </div>
 
-              {/* Mode Tabs: Default By Price (Rs.) first, By Weight (kg/g) second */}
               <div
                 className="grid grid-cols-2 gap-1.5 rounded-xl border border-slate-200 bg-slate-100 p-1"
                 role="tablist"
@@ -1756,10 +1932,11 @@ export function PosWorkspace({
                     playActionSound();
                     setCustomEntryMode('price');
                     setCustomWeightError(null);
-                    setTimeout(() => {
-                      priceInputRef.current?.focus();
-                      priceInputRef.current?.select();
-                    }, 15);
+                    if (!tabletModeRef.current) {
+                      setTimeout(() => {
+                        priceInputRef.current?.focus();
+                      }, 15);
+                    }
                   }}
                   className={`rounded-lg py-2 px-3 text-xs font-extrabold transition-colors ${
                     customEntryMode === 'price'
@@ -1777,10 +1954,11 @@ export function PosWorkspace({
                     playActionSound();
                     setCustomEntryMode('weight');
                     setCustomWeightError(null);
-                    setTimeout(() => {
-                      weightInputRef.current?.focus();
-                      weightInputRef.current?.select();
-                    }, 15);
+                    if (!tabletModeRef.current) {
+                      setTimeout(() => {
+                        weightInputRef.current?.focus();
+                      }, 15);
+                    }
                   }}
                   className={`rounded-lg py-2 px-3 text-xs font-extrabold transition-colors ${
                     customEntryMode === 'weight'
@@ -1794,7 +1972,6 @@ export function PosWorkspace({
 
               {customEntryMode === 'price' ? (
                 <>
-                  {/* Quick Price Presets */}
                   <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5">
                     {[100, 200, 250, 300, 500, 750, 1000, 1500].map((amt) => {
                       const strAmt = String(amt);
@@ -1820,7 +1997,6 @@ export function PosWorkspace({
                     })}
                   </div>
 
-                  {/* Direct Amount Input (Rs.) */}
                   <div className="flex items-center gap-3">
                     <label
                       htmlFor="custom-price-value-input"
@@ -1834,6 +2010,7 @@ export function PosWorkspace({
                       type="text"
                       inputMode="decimal"
                       aria-label="Custom amount in Rupees"
+                      placeholder="Enter Rs."
                       required
                       value={priceInput}
                       onChange={(e) => {
@@ -1842,13 +2019,12 @@ export function PosWorkspace({
                         setPriceInput(val);
                         setCustomWeightError(null);
                       }}
-                      className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-right font-mono text-lg font-extrabold text-black focus:border-blue-600 focus:outline-none"
+                      className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-right font-mono text-lg font-extrabold text-black placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
                     />
                   </div>
                 </>
               ) : (
                 <>
-                  {/* Big Quick-Set Weight Buttons */}
                   <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5">
                     {[
                       { label: '100 g', unit: 'g' as const, val: '100' },
@@ -1884,7 +2060,6 @@ export function PosWorkspace({
                     })}
                   </div>
 
-                  {/* Unit Toggle + Input */}
                   <div className="grid grid-cols-12 gap-2 items-center">
                     <div className="col-span-4 grid grid-cols-2 gap-1.5">
                       <button
@@ -1941,7 +2116,6 @@ export function PosWorkspace({
                 </>
               )}
 
-              {/* Live Weight & Price Preview */}
               <div className="rounded-xl bg-slate-100 border border-slate-200 px-4 py-3 flex items-center justify-between tabular-nums">
                 <div className="flex flex-col">
                   <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
@@ -1995,7 +2169,177 @@ export function PosWorkspace({
         </div>
       )}
 
-      {/* Post-Close Return Cash Summary Modal (Receipt Auto-Downloaded as JPG, Back to Invoice Supported) */}
+      {/* Custom Unregistered Item Modal (Price, Weight, Quantity all optional, >=1 required) */}
+      {showUnregisteredModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="custom-unregistered-title"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white text-black shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4 bg-slate-50">
+              <div className="flex items-center gap-2">
+                <Plus className="w-5 h-5 text-blue-600" />
+                <h2
+                  id="custom-unregistered-title"
+                  className="text-base font-extrabold text-black"
+                >
+                  Add Custom Item
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowUnregisteredModal(false)}
+                aria-label="Close custom item modal"
+                className="rounded-lg p-1.5 text-slate-600 hover:bg-slate-200 hover:text-black"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAddUnregisteredItem} className="p-5 space-y-4">
+              <p className="text-xs font-medium text-slate-600">
+                Enter an unregistered item. Fill at least one of Price, Weight, or Quantity.
+              </p>
+
+              <div>
+                <label
+                  htmlFor="unreg-item-name"
+                  className="block text-xs font-bold text-slate-800 mb-1"
+                >
+                  Item Name (optional)
+                </label>
+                <input
+                  id="unreg-item-name"
+                  type="text"
+                  autoFocus={!tabletMode}
+                  value={unregName}
+                  onChange={(e) => {
+                    setUnregName(e.target.value);
+                    setUnregError(null);
+                  }}
+                  placeholder="Custom Item"
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-black placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="unreg-item-price"
+                    className="block text-xs font-bold text-slate-800 mb-1"
+                  >
+                    Price (Rs.) (optional)
+                  </label>
+                  <input
+                    id="unreg-item-price"
+                    type="text"
+                    inputMode="decimal"
+                    value={unregPrice}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (v !== '' && !/^\d*\.?\d*$/.test(v)) return;
+                      setUnregPrice(v);
+                      setUnregError(null);
+                    }}
+                    placeholder="0.00"
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-right font-mono text-sm font-bold text-black placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="unreg-item-qty"
+                    className="block text-xs font-bold text-slate-800 mb-1"
+                  >
+                    Quantity (optional)
+                  </label>
+                  <input
+                    id="unreg-item-qty"
+                    type="text"
+                    inputMode="decimal"
+                    value={unregQty}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (v !== '' && !/^\d*\.?\d*$/.test(v)) return;
+                      setUnregQty(v);
+                      setUnregError(null);
+                    }}
+                    placeholder="1"
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-right font-mono text-sm font-bold text-black placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="unreg-item-weight"
+                  className="block text-xs font-bold text-slate-800 mb-1"
+                >
+                  Weight (optional)
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="unreg-item-weight"
+                    type="text"
+                    inputMode="decimal"
+                    value={unregWeight}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (v !== '' && !/^\d*\.?\d*$/.test(v)) return;
+                      setUnregWeight(v);
+                      setUnregError(null);
+                    }}
+                    placeholder="Weight"
+                    className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-right font-mono text-sm font-bold text-black placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                  />
+                  <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1">
+                    {(['g', 'kg'] as const).map((unit) => (
+                      <button
+                        key={unit}
+                        type="button"
+                        onClick={() => setUnregWeightUnit(unit)}
+                        className={`rounded-lg px-3 py-1.5 text-xs font-bold ${
+                          unregWeightUnit === unit
+                            ? 'bg-blue-600 text-white'
+                            : 'text-black hover:bg-white'
+                        }`}
+                      >
+                        {unit}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {unregError && (
+                <p role="alert" className="text-xs font-bold text-red-600">
+                  {unregError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowUnregisteredModal(false)}
+                  className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-bold text-black hover:bg-slate-100"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-xl bg-blue-600 px-5 py-2 text-sm font-extrabold text-white hover:bg-blue-700"
+                >
+                  Add to Invoice
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Post-Close Return Cash Summary Modal */}
       {completedSaleSummary && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
@@ -2017,7 +2361,6 @@ export function PosWorkspace({
             </div>
 
             <div className="p-5 space-y-4 overflow-y-auto">
-              {/* Big Return Cash Readout */}
               <div className="rounded-xl bg-slate-100 border border-slate-200 p-4 text-center">
                 <span className="block text-xs font-bold uppercase tracking-wider text-slate-600">
                   {completedSaleSummary.paymentMethod === 'online'
@@ -2040,7 +2383,6 @@ export function PosWorkspace({
                 </div>
               </div>
 
-              {/* Bought Items List */}
               <div className="rounded-xl border border-slate-200 bg-white divide-y divide-slate-100">
                 {completedSaleSummary.items.map((item, idx) => (
                   <div
