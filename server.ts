@@ -73,19 +73,16 @@ const DEFAULT_USER_HASHES: Record<'tharushi' | 'nimali', { canonical: 'Tharushi'
   tharushi: {
     canonical: 'Tharushi',
     hash:
-      process.env.POS_AUTH_THARUSHI_HASH ||
       'be45c3315571c59da540af641a3c5f4f:96e8d4e9dfea0e45e10c9e447ff88deac9f569d4c8581730bf69ca9227f73239cb8e34e844508f85bd51d0bb4c713b403e011590b3c8ba40ff13ebf0d65d6188',
   },
   nimali: {
     canonical: 'Nimali',
     hash:
-      process.env.POS_AUTH_NIMALI_HASH ||
       '08ca3e718987dfeaffdf68d6b12c7b80:6f44a9613c8e9ef7eae37174245708f151f3ae08ea78b82ab31511c871e6409bfdcffda6db734a8bce188580c0c85b0e760b9325677713b35a250065d52a9f3f',
   },
 };
 
 const FORMAT_PIN_HASH =
-  process.env.POS_FORMAT_PIN_HASH ||
   '8fa6a17436287da6649f5144ce2573b2:37216ce4d6e237dc64a3dc8c7e19c997fbc005b731905de79fd350db59853ec92fa62c0cddb409765927eb8429348c6607899cc2e0d89c36cb5b113db338a599';
 
 function verifyScryptSecret(input: string, storedDigest: string): boolean {
@@ -104,9 +101,6 @@ function verifyScryptSecret(input: string, storedDigest: string): boolean {
 }
 
 function resolveSessionSecret(): string {
-  if (process.env.POS_SESSION_SECRET && process.env.POS_SESSION_SECRET.length >= 16) {
-    return process.env.POS_SESSION_SECRET;
-  }
   try {
     if (fs.existsSync(SESSION_SECRET_FILE)) {
       const existing = fs.readFileSync(SESSION_SECRET_FILE, 'utf8').trim();
